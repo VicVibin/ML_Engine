@@ -131,7 +131,7 @@ AdamParameter::AdamParameter(str n, int out, int in, int row, int col, double no
         SafeCudaMalloc("V-matrix of AdamParameter",v,total);
         const int tpb = THREADSPERBLOCK; 
         const int bpg = (total+tpb-1) / tpb;
-        Standard_Weights<<<bpg,tpb>>>(output, total, sqrtf(XAVIER/(in*row*col)), seed); 
+        Standard_Weights<<<bpg,tpb>>>(output, total, sqrtf(XAVIER/(in * row * col)), seed); 
         fillKernel<<<bpg,tpb>>>(m,0.0f,total);
         fillKernel<<<bpg,tpb>>>(v,0.0f,total);
 };
@@ -540,25 +540,22 @@ void StandardDeNorm(const graph &X, const float img_max, const float mean, const
     //CheckError("StandardDeNorm kernel");
 }
 
-void prepare(const graph &base, const graph &input, const graph &target, int t, int T, const uint64_t seed)
+void prepare(const graph &base, const graph &input, const graph &target, const graph &t, int T, const uint64_t seed)
 {
-    if (input->total != target->total)
+    if (input->total != target->total || t->dim[0] != base->dim[0])
     {
         std::cout << "SHAPE MISMATCH IN PREPARATION \n";
-        Dimension(input); Dimension(target);
-        exit(1);
+        Dimension(base); Dimension(input); Dimension(target); Dimension(t);
+        std::exit(1);
     }
+
+    const int batch = base->dim[0];
     const int tpb = THREADSPERBLOCK;
     const int bpg = (input->total+tpb-1)/tpb;
 
     Write<<<bpg,tpb>>>(base->output, input->output, input->total);
-    //CheckError("CudaMemcpy");
-
     GaussianNoise<<<bpg,tpb>>>(target->output, 0.f, 1.f, target->total, seed);
-    //CheckError("Gaussian Noise in preparation");
-
-    AddNoise<<<bpg, tpb>>>(input->output, target->output,t, T, input->total);
-    //CheckError("Addition of Noise in preparation");
+    AddNoise<<<bpg, tpb>>>(input->output, target->output, t->output, T, batch, input->total);
 }
 
 int ArgMaxToCPU(const graph& input, int* X)
@@ -672,6 +669,25 @@ graph_tree topological_sort(const graph& root)
     return result;
 }
 
+graph GraphOperations::Make(const str& name, const std::vector<int>& dim, const bool allocate)
+{
+    if(dim.size() != 4)
+    {
+        printf("GraphOperations::Make: Requires dimsize to be 4... Received: %lu \n", dim.size());
+        std::exit(1);
+    }
+    auto node = std::make_shared<NodeBackProp>(name, dim[0], dim[1], dim[2], dim[3], allocate);
+    node->inputs = {};
+    GB += allocate * (double)(node->total) * sizeof(float) / (1ULL << 30);
+    const int tpb = THREADSPERBLOCK;
+    const int bpg = (node->total+tpb-1)/tpb;
+    node->forward = [=](){};
+    node->backward= [=](){};
+    node->zero_grad = [=](){Zerograd(node);};
+    node->free = [=](){node->clear();};
+    return node;
+}
+
 graph GraphOperations::Copy(const graph& X)
 {
     auto node = std::make_shared<NodeBackProp>("Copy of " + X->op_name, X->dim[0], X->dim[1], X->dim[2], X->dim[3],1);
@@ -685,6 +701,9 @@ graph GraphOperations::Copy(const graph& X)
     node->free = [=](){node->clear();};
     return node;
 }
+
+
+// ================= Utils  =================  //
 
 graph GraphOperations::like(const graph& X, const str name) // Does not track X ==== Made to track X last night... Big Change
 {
@@ -1241,17 +1260,66 @@ graph GraphOperations::Clamp(const graph& X, const float min, const float max)
     return node;
 }
 
-graph GraphOperations::PositionalEncoding(const int &t, const int d_model)
+graph GraphOperations::RoPE(const graph& X, const int* start_idx) // 1 based indexing of start_idx
 {
+    if (X->dim[1] != 1 || X->dim[3] % 2 != 0)
+    {
+        std::cerr << "RoPE expects input with channel dimension of 1 and spatial dimension divisible by 2\n";
+        Dimension(X);
+        std::exit(1);
+    }
 
-    auto node = std::make_shared<NodeBackProp>("SinoSuodalPosEncoding", 1, 1, 1, d_model, 1);
+    const int batch = X->dim[0];
+    const int rows = X->dim[2];
+    const int cols = X->dim[3];
+    auto node = std::make_shared<NodeBackProp>("RoPE", batch, 1, rows, cols, 1);
+    GB += (double)(node->total) * sizeof(float) / (1ULL << 30);
+    const int tpb = THREADSPERBLOCK;
+    const int bpg = (node->total+tpb-1) / tpb;
+    node->inputs = {X};
+
+    node->forward = [=]()
+    {
+        if(!start_idx) RotaryPositionalEncoding<<<bpg,tpb>>>(X->output, node->output, batch, 1, rows, cols, 1, false);
+        else RotaryPositionalEncoding<<<bpg,tpb>>>(X->output, node->output,batch, 1, rows, cols, *start_idx, false);
+        //CheckError("Runtime Matrix SinoSuodal Positional Encoding forward");
+    };
+
+    node->backward = [=]()
+    {
+        if(!start_idx) RotaryPositionalEncoding<<<bpg,tpb>>>(node->grad, X->grad,batch, 1, rows,cols, 1, true);
+        else RotaryPositionalEncoding<<<bpg,tpb>>>(node->grad, X->grad,batch, 1, rows,cols, *start_idx, true);
+        //CheckError("Runtime Matrix SinoSuodal Positional Encoding backward");
+    };
+
+    node->free = [=](){node->clear();};
+    node->zero_grad = [=](){Zerograd(node);};
+    return node;
+        
+}
+
+graph GraphOperations::PositionalEncoding(const graph& t, const int d_model)
+{ 
+     if(d_model < 3)
+    {
+        std::cout << "D model must be greater than 2 for valid PEncoding, half_dim - 1 will be  < 1 otherwise \n";
+        std::exit(1);
+    }
+    if(t->dim[1] != 1 || t->dim[2] != 1 || t->dim[3] != 1)
+    {
+        printf("Positional Encoding can only t of dim [B x 1]");
+        Dimension(t);
+        std::exit(1);
+    }
+    const int batch = t->dim[0];
+    auto node = std::make_shared<NodeBackProp>("SinoSuodalPosEncoding", t->dim[0], 1, 1, d_model, 1);
     GB += (double)(node->total) * sizeof(float) / (1ULL << 30);
     const int tpb = THREADSPERBLOCK;
     const int bpg = (node->total+tpb-1) / tpb;
     node->inputs = {};
     node->forward = [=]()
     {
-        PEncoding<<<bpg,tpb>>>(node->output, t, d_model, node->total);
+        PEncoding<<<bpg,tpb>>>(node->output, t->output, batch, d_model, node->total);
         //CheckError("SinoSuodal Positional Encoding forward");
     };
     node->free = [=](){node->clear();};
@@ -1260,7 +1328,7 @@ graph GraphOperations::PositionalEncoding(const int &t, const int d_model)
         
 }
 
-graph GraphOperations::MatrixPositionalEncoding(const graph& X, const int start_idx)
+graph GraphOperations::MatrixPositionalEncoding(const graph& X, const int* start_idx) // 1 based indexing of start_idx
 {
     if (X->dim[1] != 1)
     {
@@ -1279,14 +1347,15 @@ graph GraphOperations::MatrixPositionalEncoding(const graph& X, const int start_
     node->inputs = {X};
     node->forward = [=]()
     {
-        MatPEncoding<<<bpg,tpb>>>(X->output, node->output,batch,rows,cols, node->total, start_idx);
-        //CheckError("Matrix SinoSuodal Positional Encoding forward");
+        if(!start_idx) MatPEncoding<<<bpg,tpb>>>(X->output, node->output,batch,rows,cols, node->total, 1);
+        else MatPEncoding<<<bpg,tpb>>>(X->output, node->output,batch,rows,cols, node->total, *start_idx);
+        //CheckError("Runtime Matrix SinoSuodal Positional Encoding forward");
     };
 
     node->backward = [=]()
     {
         Accumulate<<<bpg,tpb>>>(node->grad, X->grad, node->total);
-        //CheckError("Matrix SinoSuodal Positional Encoding backward");
+        //CheckError("Runtime Matrix SinoSuodal Positional Encoding backward");
     };
 
     node->free = [=](){node->clear();};
@@ -1297,9 +1366,9 @@ graph GraphOperations::MatrixPositionalEncoding(const graph& X, const int start_
 
 graph GraphOperations::Broadcast_Add(const graph& A, const graph& B)
 {
-    if(A->dim[1] != B->dim[1])
+    if(A->dim[0] != B->dim[0] || A->dim[1] != B->dim[1])
     {
-        std::cout << "Channel mismatch in broadcast add \n";
+        std::cout << "Batch or Channel mismatch in broadcast add \n";
         Dimension(A);
         Dimension(B);
         std::exit(1);
@@ -1403,7 +1472,7 @@ graph GraphOperations::Broadcast_Channel(const graph& A, const graph& B)
     if(A->dim[1] != B->dim[3] || B->dim[1] != 1 || B->dim[2] != 1)
     {
         std::cout << "Channel mismatch in broadcast channel \n";
-        std::cout << "Expected B shape: [1, 1, 1, channels], got ["<<B->dim[0]<<", "<<B->dim[1]<<", "<<B->dim[2]<<", "<<B->dim[3]<<"]\n";
+        std::cout << "Expected B shape: [B, 1, 1, channels], got ["<<B->dim[0]<<", "<<B->dim[1]<<", "<<B->dim[2]<<", "<<B->dim[3]<<"]\n";
         Dimension(A);
         Dimension(B);
         std::exit(1);
@@ -1419,11 +1488,12 @@ graph GraphOperations::Broadcast_Channel(const graph& A, const graph& B)
     GB += (double)(node->total) * sizeof(float) / (1ULL << 30);
     const int tpb = THREADSPERBLOCK;
     const int bpg = (node->total+tpb-1)/tpb;
+    dim3 grid(channels, batch);
 
     node->forward = [=]()
     {
         //isNan(A); //isNan(B);
-        broadcast_add<<<bpg,tpb>>>(A->output, B->output, node->output, batch, channels, a, b);
+        broadcast_channel_add<<<bpg,tpb>>>(A->output, B->output, node->output, batch, channels, a, b);
         //CheckError("Broadcast Add forward");
     };
 
@@ -1432,16 +1502,12 @@ graph GraphOperations::Broadcast_Channel(const graph& A, const graph& B)
         Accumulate<<<bpg,tpb>>>(node->grad, A->grad, node->total);
         //CheckError("Broadcast Add backward - A grad");
 
-        Channel_Squeeze1D<<<b,tpb>>>(node->grad, B->grad, batch, channels, a, b);
+        batch_channel_squeeze<<<grid,tpb>>>(node->grad, B->grad, batch, channels, a, b);
         //CheckError("Broadcast Add backward - B grad");
-        
     };
 
     node->free = [=](){node->clear();};
-
     node->zero_grad = [=](){Zerograd(node);};
-
-    
     return node;
 }
 
@@ -1882,10 +1948,10 @@ graph GraphOperations::Transpose(const graph& X)
     return node;
     }
 
-graph GraphOperations::NthRow(const graph& X, const int row) // 0 based indexing
+graph GraphOperations::NthRow(const graph& X, const int row) // 1 based indexing
 {
     const int a = X->dim[0], b = X->dim[1], c = X->dim[2], d= X->dim[3];
-    auto node = std::make_shared<NodeBackProp>(X->op_name + " Last", a,b,1,d, 1);
+    auto node = std::make_shared<NodeBackProp>(X->op_name + " of row: " + std::to_string(row), a,b,1,d, 1);
     node->inputs = {X};
     GB += (double)(node->total) * sizeof(float) / (1ULL << 30);
     const int tpb = THREADSPERBLOCK;
@@ -1895,7 +1961,7 @@ graph GraphOperations::NthRow(const graph& X, const int row) // 0 based indexing
     node->free = [=](){node->clear();};
     node->zero_grad = [=](){Zerograd(node);};
     return node;
-    }
+}
 
 graph GraphOperations::MeanSquaredError(const graph& prediction, const graph& target, const bool last)
 {   
@@ -1944,7 +2010,7 @@ graph GraphOperations::MeanSquaredError(const graph& prediction, const graph& ta
     };
 
     node->free = [=](){node->clear();};
-    node->zero_grad = [=](){Zerograd("Node", node->output, node->total);};
+    node->zero_grad = [=](){Zerograd(node);};
     return node;
 }
 
@@ -2008,7 +2074,7 @@ graph GraphOperations::MeanSquaredError(const graph& prediction, const float* ta
     return node;
 }
 
-graph GraphOperations::CrossEntropy(const graph& prediction, const graph& target, const bool last)
+graph GraphOperations::CrossEntropy(const graph& prediction, const graph& target, const bool last) // Making Changes.. Note incase other code bases have issues
 {   
         bool val = true;
         for(int i = 0; i < 4; ++i) 
@@ -2040,7 +2106,7 @@ graph GraphOperations::CrossEntropy(const graph& prediction, const graph& target
             {
             WriteValueAt(node,0.0f,0); //22544
             scalar_ce_kernel<<<(prediction->total+tpb-1)/tpb, tpb>>>(prediction->output, target->output, node->output, prediction->total);
-            ScaleValue(node->output, (float)prediction->dim[3], 1);
+            ScaleValue(node->output, (float)prediction->dim[3], node->total);
             //isNan(node);
             //CheckError("Scalar CE in CE forward");
             if(last) cudaMemcpy(&loss, node->output, sizeof(float), cudaMemcpyDeviceToHost);
@@ -2052,8 +2118,9 @@ graph GraphOperations::CrossEntropy(const graph& prediction, const graph& target
         node->backward = [=]()
         {   
             deriv_ce_kernel<<<bpg,tpb>>>(prediction->output,target->output,node->grad,prediction->grad,target->total,last,false);
-            //isNan(prediction, 1);
-            //CheckError("derivative of CE in CE backward");
+            ScaleValue(prediction->grad, (float)prediction->dim[3], prediction->total);
+            isNan(prediction, 1);
+            CheckError("derivative of CE in CE backward");
         };
 
         node->free = [=](){node->clear();};
@@ -2118,7 +2185,7 @@ graph GraphOperations::SoftMaxCrossEntropy(const graph& prediction, const graph&
             cudaFree(maxArr);
         };
         
-        node->zero_grad = [=](){Zerograd("Node",node->output,1);};
+        node->zero_grad = [=](){Zerograd(node);};
 
         return node;
     }
@@ -2183,7 +2250,7 @@ graph GraphOperations::CSInfoNCE(const graph& prediction, const int num_pos, con
  */
     // Use only the first row for the cosine similarity   
     auto z_norm  = RMSNorm(prediction, 0);                            // [B x K x W]
-    auto z_first = NthRow(z_norm, 0);                                // [B x 1 x K]
+    auto z_first = NthRow(z_norm, 1);                                // [B x 1 x K]
     auto similarity = Scale(BMMABT(z_first, z_norm), temperature);   // [B X 1 X K]
     auto infonce = NCE(similarity, num_pos, num_neg);
     return BATCHMEAN(infonce);
@@ -2480,14 +2547,18 @@ graph GraphOperations::SOFTMASK(const graph& X, const int type) // type 0: row-w
 
     node->forward = [=]() 
     {   
-        //isNan(X);
+       
+        isNan(X);
+        //printGPU(X);  
         SoftMask(X->output, arr, node->output, maxArr, a, b, c, d, type);
-         //CheckError("Softmask forward");
+        isNan(node);
+        //printGPU(node);
+        CheckError("Softmask forward");
     };
 
     node->backward = [=]() 
     {
-        deriv_SoftMax(node->output, node->grad, X->grad,a, b, c, d, type);
+        deriv_SoftMax(node->output, node->grad, X->grad, a, b, c, d, type);
         //CheckError("Deriv Softmask in Softmask");
         //isNan(X, 1);
     };
@@ -2550,6 +2621,55 @@ graph GraphOperations::Scale(const graph& input, const float scale, const bool l
     return node; 
     }
 
+graph GraphOperations::Scalar_Multiply(const graph& input, const graph& scale, const bool last)
+{
+    bool condition = true;
+    for(int i = 1; i < 4; i++) {if(scale->dim[i] != 1) condition  = false;}
+    if(!condition) std::cout << "Scalar multiply only works for scale of shape [B x 1] or [1] \n";
+    const int a = input->dim[0], b = input->dim[1], c = input->dim[2], d = input->dim[3];
+    auto node = std::make_shared<NodeBackProp>("Scale", a,b,c,d, 1);
+    node->inputs = {input};    
+    GB += (double)node->total * sizeof(float) / (1ULL << 30);
+    const int tpb = THREADSPERBLOCK;
+    const int bpg = (node->total+tpb-1)/tpb;
+
+    node->forward = [=]() 
+    {   
+        //isNan(input);
+        if(a == 1) Scale_Write<<<bpg,tpb>>>(input->output, node->output, node->total, scale->output);
+        else  Scale_Write<<<bpg,tpb>>>(input->output, node->output,a, node->total,    scale->output);
+        //CheckError("Scale Value in Scale forward");
+
+    };
+
+    node->backward = [=]() 
+    {
+        if(last) fillKernel<<<bpg,tpb>>>(node->grad, 1.0f, node->total);
+
+        if(a == 1) Accumulate<<<bpg,tpb>>>(node->grad, input->grad, node->total, scale->output);
+        else   AccumulateB<<<bpg,tpb>>>(node->grad, input->grad, scale->output, a,node->total);
+        
+        //CheckError("Deriv Scale in Scale");
+        //isNan(input, 1);
+    };
+
+    node->free =  [=](){node->clear();};
+    node->zero_grad = [=](){Zerograd(node);};
+    return node; 
+    }
+
+graph GraphOperations::Constant(const float constant, const bool clearable)
+{
+    auto node = std::make_shared<NodeBackProp>(std::to_string(constant), 1,1,1,1,1);
+    GB += (double)node->total * sizeof(float) / (1ULL << 30);
+    WriteValueAt(node, constant, 0);  
+    node->forward = [=](){return;};
+    node->backward = [=](){return;};
+    node->free =  [=](){if(clearable) node->clear();};
+    node->zero_grad = [=](){Zerograd(node);};
+    return node;
+}
+
 graph GraphOperations::Constant_like(const graph& X, const float constant)
 {
     const int a = X->dim[0], b = X->dim[1], c = X->dim[2], d = X->dim[3];
@@ -2558,15 +2678,12 @@ graph GraphOperations::Constant_like(const graph& X, const float constant)
     GB += (double)node->total * sizeof(float) / (1ULL << 30);
     const int tpb = THREADSPERBLOCK;
     const int bpg = (node->total+tpb-1)/tpb;
-    std::mt19937 rng{std::random_device{}()};
     node->forward = [=](){fillKernel<<<bpg,tpb>>>(node->output, constant, X->total);};
     node->backward = [=](){return;};
     node->free =  [=](){node->clear();};
     node->zero_grad = [=](){Zerograd(node);};
     return node; 
 }
-
-
 
 graph GraphOperations::GaussianNoise_like(const graph& X, const float mean, const float std)
 {
@@ -3077,6 +3194,78 @@ graph GraphOperations::BATCHMEAN(const graph& X)
     return node; 
     }
 
+graph GraphOperations::VectorNorm(const graph& X) // Normalizes over the last dimension
+{
+    const int a = X->dim[0], b = X->dim[1], c = X->dim[2], d = X->dim[3];
+    const float gamma = 1.0f, beta = 0.0f, epsilon = 1e-5f;
+    auto node = std::make_shared<NodeBackProp>("VectorNorm",a,b,c,d,1);
+    const int total = node->total;
+    const int cap_vector = a*b*c;
+    float *mean, *std, *ggamma_mean, *ggammanode_mean;
+    float *ggamma, *ggammanode;
+    constexpr unsigned int tpb = THREADSPERBLOCK;
+    constexpr unsigned int wpb = 32;
+    const unsigned int bpg = (X->total + tpb - 1) / tpb;
+
+    SafeCudaMalloc("LayerNorm ggamma", ggamma, total);
+    SafeCudaMalloc("LayerNorm ggammanode", ggammanode, total);
+    SafeCudaMalloc("LayerNorm mean", mean, cap_vector);
+    SafeCudaMalloc("LayerNorm  std", std,  cap_vector);
+    SafeCudaMalloc("LayerNorm ggamma_mean", ggamma_mean, cap_vector);
+    SafeCudaMalloc("LayerNorm ggammanode_mean", ggammanode_mean,  cap_vector);
+
+    GB += (double)(3 * total + 4 * cap_vector) * sizeof(float) / (1ULL << 30);
+
+    node->inputs = {X};
+
+    node->forward = [=]()
+    {
+
+        //isNan(X);
+        Write<<<bpg,tpb>>>(X->output, node->output, total);
+        //CheckError("CudaMemcpy of LayerNorm");
+
+        VectorMean<<<cap_vector, wpb>>>(X->output,mean,a,b,c,d);
+        //CheckError("VectorMean of VectorNorm");
+
+        VectorStd<<<cap_vector, wpb>>>(X->output,mean,std,a,b,c,d);
+        //CheckError("VectorStd of VectorNorm");
+
+        VNorm<<<bpg,tpb>>>(node->output,mean,std,a,b,c,d,gamma,beta,epsilon);
+        //CheckError("VNorm of VectorNorm");
+    };
+
+    node->backward = [=]()
+    {
+        //isNan(node, 1);
+        Scale_Write<<<bpg,tpb>>>(node->grad, ggamma, total, gamma);
+
+        mulKernel<<<bpg,tpb>>>(ggamma, node->output,ggammanode, total);
+        //CheckError("Multiply");
+
+        VectorMean<<<cap_vector, wpb>>>(ggamma, ggamma_mean, a,b,c,d, false);
+        VectorMean<<<cap_vector, wpb>>>(ggammanode, ggammanode_mean, a,b,c,d, false);
+        //CheckError("VectorMean of ggammas");
+
+        VectorBackward<<<bpg, tpb>>>(X->grad,node->output,node->grad,ggamma_mean,ggammanode_mean,std,gamma,epsilon,a,b,c,d);
+        //CheckError("LayerBackward of LayerNorm");
+    };
+
+    node->free = [=]()
+    {
+        node->clear();
+        cudaFree(mean);
+        cudaFree(std);
+        cudaFree(ggamma);
+        cudaFree(ggammanode);
+        cudaFree(ggamma_mean);
+        cudaFree(ggammanode_mean);
+    };
+
+    node->zero_grad = [=](){Zerograd(node);};
+    return node;
+}
+
 graph GraphOperations::LayerNorm(const graph& X)
 {
     const int a = X->dim[0], b = X->dim[1], c = X->dim[2], d = X->dim[3];
@@ -3359,6 +3548,69 @@ graph GraphOperations::track(const graph_tree& X)
 
 }
   
+graph GraphOperations::GenerateGrid(const unsigned int H, const unsigned int W)
+{
+    const int tpb = THREADSPERBLOCK;
+    const int N = H * W;
+    auto node = std::make_shared<NodeBackProp>("GenerateGrid", 1, N, 1, 2,1);
+    GB += (double)(node->total) * sizeof(float) / (1ULL << 30);
+    GenerateGridKernel<<<(tpb + N - 1) / tpb, tpb>>>(node->output, H, W);
+    node->forward = [=](){};
+    node->backward= [=](){};
+    node->zero_grad = [=](){Zerograd(node);};
+    node->free = [=]() { node->clear(); };
+    return node;
+}
+
+graph GraphOperations::GridSample(const graph& input1, const graph& input2, const str& mode, const str& padding_mode, const bool align_corners)
+{
+    if (mode != "bilinear" || padding_mode != "border")
+    {
+        std::cout << "GridSample currently only supports mode=\"bilinear\", padding_mode=\"border\"\n";
+        std::exit(1);
+    }
+
+    const int batch    = input1->dim[0];
+    const int channels = input1->dim[1];
+    const int Hf        = input1->dim[2];
+    const int Wf        = input1->dim[3];
+    const int N          = input2->dim[1];
+
+    if (input2->dim[0] != batch || input2->dim[2] != 1 || input2->dim[3] != 2)
+    {
+        std::cout << "GridSample expects grid shaped [B, N, 1, 2] matching feature map batch\n";
+        Dimension(input1);
+        Dimension(input2);
+        std::exit(1);
+    }
+
+    const int tpb = THREADSPERBLOCK;
+    auto node = std::make_shared<NodeBackProp>("GridSample", batch, channels, N, 1,1);
+    node->inputs = {input1, input2};
+    GB += (double)(node->total) * sizeof(float) / (1ULL << 30);
+
+    node->forward = [=]()
+    {
+        //isNan(input1); //isNan(input2);
+        GridSampleBilinearForward<<<(tpb+node->total-1)/tpb,tpb>>>(input1->output, input2->output, node->output,
+        batch, channels, Hf, Wf, N, align_corners);
+        //CheckError("GridSample forward");
+    };
+
+    node->backward = [=]()
+    {
+        GridSampleBilinearBackward<<<(tpb+node->total-1)/tpb,tpb>>>(input1->output, input2->output, node->grad,
+        input1->grad, input2->grad, batch, channels, Hf, Wf, N, align_corners);
+        //CheckError("GridSample backward");
+        //isNan(input1, 1); //isNan(input2, 1);
+    };
+
+    node->zero_grad = [=]() { Zerograd(node); };
+    node->free = [=]() { node->clear(); };
+
+    return node;
+}
+
 void GraphOperations::clipNorm(double* global_scale) {for(auto&node : nodes) if(node->clipnorm) node->clipnorm(global_scale);}
     
 void GraphOperations::accumulate(double* global_scale) 
@@ -3367,9 +3619,10 @@ void GraphOperations::accumulate(double* global_scale)
         Sqrt_Scale<<<1,1>>>(global_scale,1.0f,0);
 }
 
-void GraphOperations::ParameterUpdate(const graph&X, const bool show, const float lr, const bool adamw) 
+void GraphOperations::ParameterUpdate(const graph&X, const bool show, const float lr, const bool adamw, const bool check_nan) 
 {
     if(X) nodes = topological_sort(X);
+    if(show) std::cout << "Parameter Update of GraphOperations begin \n";
     if (nodes.size() == 0)
     {
         printf("Warning... Nodes list is empty and parameter update cannot run.. \n You may have forgotten to topologically sort \n");
@@ -3378,14 +3631,15 @@ void GraphOperations::ParameterUpdate(const graph&X, const bool show, const floa
 
     for(auto&node : nodes) if(node->updateParams)
     {
-        node->updateParams(lr, adamw);
-        if(show) printHeadGPU(node, 1);
+        node->updateParams(lr, adamw, show);
+        if(check_nan) {isNan(node); isNan(node,1); CheckError("Isnane of " + node->op_name);}
     } 
 }
 
 void GraphOperations::forward(const graph&X, const bool calc_loss, const bool show, const bool time, const bool check_nan) 
 {   
     if(X)nodes = topological_sort(X);
+    if(show) std::cout << "Forward Pass of GraphOperations begin \n";
     if(calc_loss) calculate_loss = true;
     if (nodes.size() == 0)
     {
@@ -3395,13 +3649,15 @@ void GraphOperations::forward(const graph&X, const bool calc_loss, const bool sh
     
     for (auto& node : nodes)
     {
+
         Timing timer(node->op_name + " forward");
         if(time){ CheckError("Before " + node->op_name + " forward"); timer.start();}
         if (node->forward) 
         {  
+            if(show) std::cout << "Calling Node: " << node->op_name << "\n";
             node->forward();
-            if(check_nan) {isNan(node); CheckError("IsNan of " + X->op_name);}
-            if(show) {Dimension(node); printHeadGPU(node);}          
+            if(check_nan) {isNan(node); CheckError("IsNan of " + node->op_name);}
+            if(show) {Dimension(node); printHeadGPU(node);}         
         }
 
         if(time){ CheckError("After " + node->op_name + " forward"); timer.end();}
@@ -3409,9 +3665,10 @@ void GraphOperations::forward(const graph&X, const bool calc_loss, const bool sh
     calculate_loss = false;
 }
 
-void GraphOperations::backward(const graph&X,const bool show, const bool time, const bool check_nan) 
+void GraphOperations::backward(const graph&X, const bool show, const bool time, const bool check_nan) 
 {
     if(X) nodes = topological_sort(X);
+    if(show) std::cout << "Backward Pass of GraphOperations begin \n";
     if (nodes.size() == 0)
     {
         printf("Warning... Nodes list is empty and bacward cannot run.. \n You may have forgotten to topologically sort \n");
@@ -3431,7 +3688,7 @@ void GraphOperations::backward(const graph&X,const bool show, const bool time, c
     } 
 }
 
-void GraphOperations::zero_grad(const graph&X, const bool show) 
+void GraphOperations::zero_grad(const graph&X, const bool show, const bool time) 
 {
     if(X) nodes = topological_sort(X);
     if (nodes.size() == 0)
@@ -3442,9 +3699,12 @@ void GraphOperations::zero_grad(const graph&X, const bool show)
     for (auto it = nodes.rbegin(); it != nodes.rend(); ++it){   
     if ((*it)->zero_grad)
     {
-        //std::cout << "Zeroing gradient of" + (*it)->op_name + "\n";
+        Timing timer((*it)->op_name + " zero_grad");
+        if(time){ CheckError("Previous"); timer.start();}
+        if(show)std::cout << "Zeroing gradient of "+ (*it)->op_name + "\n";
         (*it)->zero_grad();
-        //CheckError((*it)->op_name);
+        if(show) CheckError((*it)->op_name);
+        if(time){ CheckError("After " + (*it)->op_name + " zero_grad"); timer.end();}
     }}
 }
 
@@ -3458,6 +3718,14 @@ void GraphOperations::printNodes(const graph&X, const int show)
     if (show == 1) printHeadGPU(node);
     if (show == 2) printHeadGPU(node,1);
     }}
+}
+
+void GraphOperations::ParamCount(const graph&X) 
+{
+    if(X) nodes = topological_sort(X);
+    unsigned long long total_params = 0;
+    for (auto& node : nodes) { if (node->param_count) node->param_count(&total_params);}
+    std::cout << "Total number of parameters: " << total_params << "\n";
 }
 
 void GraphOperations::printParams(const graph&X, const bool show) 
@@ -3589,10 +3857,17 @@ graph Linear::forward(const graph & X)
             if(bias) B1.gradnorm(global_scale);
         };
 
-        node->updateParams = [=](const float lr, const bool adamw)
+        node->updateParams = [=](const float lr, const bool adamw, const bool show = false)
         {
             W1.update(lr, adamw);
             if(bias) B1.update(lr, adamw);
+            if(show) {printHeadGPU(W1); printHeadGPU(B1);}
+        };
+        
+        node->param_count = [=](unsigned long long* num_params)
+        {
+            *num_params += W1.total; 
+            if(bias) *num_params += B1.total;
         };
 
         node->printparams = [=](const bool full)
@@ -3701,16 +3976,23 @@ public:
             if(bias) B1.gradnorm(global_scale);
         };
 
-        node->updateParams = [=](const float lr, const bool adamw)
+        node->updateParams = [=](const float lr, const bool adamw, const bool show = false)
         {
             W1.update(lr, adamw);
             if(bias) B1.update(lr, adamw);
+            if(show) {printHeadGPU(W1); printHeadGPU(B1);}
+        };
+
+        node->param_count = [=](unsigned long long* num_params)
+        {
+            *num_params += W1.total; 
+            if(bias) *num_params += B1.total;
         };
 
         node->printparams = [=](const bool full)
         {
-        if(!full){printHeadGPU(W1);  if (bias) { printHeadGPU(B1); };}
-        else {printGPU(W1); if (bias) { printGPU(B1); };};
+            if(!full){printHeadGPU(W1);  if (bias) { printHeadGPU(B1); };}
+            else {printGPU(W1); if (bias) { printGPU(B1); };};
         };
 
         return node;
@@ -3765,7 +4047,9 @@ graph Convolute2D::forward(const graph& X)
     node->backward = [=]()
     {
         //isNan(node, 1);
+        isNan(X); isNan(node, 1);
         GV2D<<<grid_weight_grad, block_wgt>>>(X->output,node->grad,W1.grad,batch,out,inp,a,b,c,d,pad,stride);
+        isNan(W1);
         Channel_Squeeze1D<<<out,tpb>>>(node->grad,B1.grad,batch,out,outR,outC);
         CV2D_GradInput<<<grid_input_grad, block_fwd>>>(node->grad,W1.output,X->grad,batch,out,inp,a,b,c,d,outR, outC,pad, stride);
         //CheckError("Weight + Bias + Input Gradient in " + name);
@@ -3799,18 +4083,23 @@ graph Convolute2D::forward(const graph& X)
         B1.gradnorm(global_scale);
     };
     
-    node->updateParams = [=](const float lr, const bool adamw)
+    node->updateParams = [=](const float lr, const bool adamw, const bool show = false)
     {
         W1.update(lr, adamw);
         B1.update(lr, adamw);
+        if(show) {printHeadGPU(W1); printHeadGPU(B1);}
     };
-    
+
+    node->param_count = [=](unsigned long long *num_params)
+    {
+        *num_params += W1.total; 
+        *num_params += B1.total;
+    };
+
     node->printparams = [=](const bool full)
     {
         if(!full){printHeadGPU(W1); printHeadGPU(B1);}
-        else {printGPU(W1); printGPU(B1);};
-        
-        
+        else {printGPU(W1); printGPU(B1);};  
     };
 
     return node;
@@ -3863,8 +4152,6 @@ graph Convolute2DT::forward(const graph& X)
 
     node->backward = [=]()
     {
-        isNan(node, 1);
-
         GVT2D<<<out,tpb>>>(X->output, node->grad, W1.grad, batch, out, inp, inp_h, inp_w, c, d, pad, stride);
         Channel_Squeeze1D<<<out,tpb>>>(node->grad, B1.grad, batch, out, out_h, out_w);
         //CheckError("Gradient w.r.t W and B1 for ConvTranspose2D");
@@ -3895,17 +4182,23 @@ graph Convolute2DT::forward(const graph& X)
         B1.gradnorm(global_scale);
     };
 
-    node->updateParams = [=](const float lr, const bool adamw)
+    node->updateParams = [=](const float lr, const bool adamw, const bool show = false)
     {
         W1.update(lr, adamw);
         B1.update(lr, adamw);
+        if(show) {printHeadGPU(W1); printHeadGPU(B1);}
+    };
+
+    node->param_count = [=](unsigned long long *num_params)
+    {
+        *num_params += W1.total; 
+        *num_params += B1.total;
     };
 
     node->printparams = [=](const bool full)
     {
         if(full){printGPU(W1); printGPU(B1);}
         else {printHeadGPU(W1); printHeadGPU(B1);}
-
     };
 
     return node;

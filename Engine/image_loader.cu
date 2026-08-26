@@ -16,6 +16,8 @@ void BPrintImage(const graph &X,const int delay_s, const int row_size, const int
     X_in->clear();
 }
 
+void Ipointer::clear(){free(memory);labels.clear();};
+
 Ipointer i2p(const std::string& filepath, int row_size, int col_size) 
 {
     Ipointer result;
@@ -48,6 +50,7 @@ Ipointer i2p(const std::string& filepath, int row_size, int col_size)
     result.dimensions[1] = channels;
     result.dimensions[2] = rows;
     result.dimensions[3] = cols;
+    result.labels = {filepath};
     return result;
 }
 
@@ -116,7 +119,7 @@ graph Bi2n(str filepath,const int num_images, const int row_size , const int col
     for(auto & name : X.labels){std::cout << name << "\n";}
     auto node = std::make_shared<NodeBackProp>(filepath,X.dimensions[0],X.dimensions[1],X.dimensions[2], X.dimensions[3], 1);
     cudaMemcpy(node->output, X.memory, node->total * sizeof(float), cudaMemcpyHostToDevice);
-    free(X.memory);
+    X.clear();
     return node;
 }
 
@@ -132,7 +135,7 @@ graph i2n(std::string filepath, int row_size, int col_size)
     Ipointer X = i2p(filepath, row_size, col_size);
     auto node = std::make_shared<NodeBackProp>(filepath,X.dimensions[0],X.dimensions[1],X.dimensions[2], X.dimensions[3], 1);
     cudaMemcpy(node->output, X.memory, node->total * sizeof(float), cudaMemcpyHostToDevice);
-    free(X.memory);
+    X.clear();
     return node;
 }
 
@@ -203,3 +206,90 @@ cv::Mat Bn2i(const graph X)
     return img;
 }
 
+ImageLoader::ImageLoader(const str& folder, const int batch_,  const int num_images, const int img_size_) : filepath(folder), 
+total(num_images), img_size(img_size_), batch(batch_)
+{
+    base = Bi2p(filepath, total, img_size, img_size);
+}
+ImageLoader::~ImageLoader(){base.clear();};
+std::pair<graph, Text> ImageLoader::load_linear() // Loads linearly through batch
+{
+    const int b = batch;
+    const int c = base.dimensions[1];
+    const int h = img_size;
+    auto node = GraphOperations::Make("Loaded Images", {b,c,h,h});
+    int offset = 0;
+    Text labels(batch);
+    std::string* label = labels.data();
+    node->inputs = {};
+    node->forward = [=]() mutable
+    {
+        for(int i = 0; i < batch; i++) label[i] = base.labels[offset + i];
+        cudaMemcpy(node->output, base.memory + offset *c*h*h, sizeof(float)*node->total, cudaMemcpyHostToDevice);
+        if(batch != total) offset = (offset + batch) % (total - batch);
+        StandardNorm(node);
+    };
+    node->backward = [=](){};
+    node->free = [=](){node->clear();};
+    return {node, std::move(labels)}; 
+}
+std::pair<graph, Text> ImageLoader::load_random() // Loads from dist(0, total - batch)
+{
+    const int b = batch;
+    const int c = base.dimensions[1];
+    const int h = img_size;
+    auto node = GraphOperations::Make("Loaded Images", {b,c,h,h});
+    std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution dist(0, total - batch);
+    Text labels(batch);
+    std::string* label = labels.data(); 
+    node->inputs = {};
+    node->forward = [=]() mutable
+    {
+        int offset = dist(rng);
+        for(int i=0; i < batch; ++i) label[i] = base.labels[offset + i];
+        cudaMemcpy(node->output, base.memory + offset*c*h*h, sizeof(float)*node->total, cudaMemcpyHostToDevice);
+        StandardNorm(node);
+    };
+    node->backward = [=](){};
+    node->free = [=](){node->clear();};
+    return {node, std::move(labels)}; 
+}
+
+graph ImageLoader::raw_linear() // Loads linearly through batch
+{
+    const int b = batch;
+    const int c = base.dimensions[1];
+    const int h = img_size;
+    auto node = GraphOperations::Make("Loaded Images", {b,c,h,h});
+    int offset = 0;
+    node->inputs = {};
+    node->forward = [=]() mutable
+    {
+        cudaMemcpy(node->output, base.memory + offset *c*h*h, sizeof(float)*node->total, cudaMemcpyHostToDevice);
+        if(batch != total) offset = (offset + batch) % (total - batch);
+        StandardNorm(node);
+    };
+    node->backward = [=](){};
+    node->free = [=](){node->clear();};
+    return node; 
+}
+graph ImageLoader::raw_random() // Loads from dist(0, total - batch)
+{
+    const int b = batch;
+    const int c = base.dimensions[1];
+    const int h = img_size;
+    auto node = GraphOperations::Make("Loaded Images", {b,c,h,h});
+    std::mt19937 rng{std::random_device{}()};
+    std::uniform_int_distribution dist(0, total - batch);
+    node->inputs = {};
+    node->forward = [=]() mutable
+    {
+        int offset = dist(rng);
+        cudaMemcpy(node->output, base.memory + offset*c*h*h, sizeof(float)*node->total, cudaMemcpyHostToDevice);
+        StandardNorm(node);
+    };
+    node->backward = [=](){};
+    node->free = [=](){node->clear();};
+    return node; 
+}

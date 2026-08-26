@@ -1,13 +1,13 @@
 #include "kernels.h"
 
-__device__ __forceinline__ double warpReduceSum(double val, int offset)
+__device__ __forceinline__ float warpReduceSum(float val, int offset)
 {
     for (int off = offset; off > 0; off >>= 1) 
         val += __shfl_down_sync(0xffffffff, val, off);
     return val;
 }
 
-__device__ __forceinline__ double block_reduce_sum(double val, double* smem)
+__device__ __forceinline__ float block_reduce_sum(float val, float* smem)
 {
     const int lane   = threadIdx.x & 31;
     const int warpId = threadIdx.x >> 5;
@@ -25,14 +25,14 @@ __device__ __forceinline__ double block_reduce_sum(double val, double* smem)
     return val;                           
 }
 
-__device__ __forceinline__ double warpReduceProd(double val, int offset)
+__device__ __forceinline__ float warpReduceProd(float val, int offset)
 {
     for (int off = offset; off > 0; off >>= 1) 
         val *= __shfl_down_sync(0xffffffff, val, off);
     return val;
 }
 
-__device__ __forceinline__ double block_reduce_prod(double val, double* smem)
+__device__ __forceinline__ float block_reduce_prod(float val, float* smem)
 {
     const int lane   = threadIdx.x & 31;
     const int warpId = threadIdx.x >> 5;
@@ -99,7 +99,7 @@ __global__ void nth_row_kernel(const float* __restrict__ X, float* __restrict__ 
     const unsigned long long b_idx = idx / (c * w);
     const unsigned long long c_idx = (idx / w) % c;
     const unsigned long long w_idx = (idx % w);
-    const unsigned long long src = b_idx*c*h*w + c_idx*h*w + which_row * w + w_idx;
+    const unsigned long long src = b_idx*c*h*w + c_idx*h*w + (which_row-1) * w + w_idx;
     if(deriv) Y[src] += X[idx];
     else Y[idx] = X[src];
 
@@ -144,23 +144,57 @@ __global__ void mulKernel(const float*  X, const float* Y, float* Z, const unsig
     else Z[idx] = X[idx]*Y[idx];
 }
 
-__global__ void PEncoding(float* __restrict__ X, const int t, const int t_dim, const int total_size)
+__global__ void RotaryPositionalEncoding(const float* __restrict__ X, float* __restrict__ Y, const unsigned int batch, const unsigned int channel, const unsigned int height, const unsigned int width, const unsigned int offset, const bool deriv)
 {
-    const int global_idx = threadIdx.x + blockDim.x * blockIdx.x;
-    if(global_idx >= total_size) return;
-    
-    const int half_dim = t_dim / 2;
-    const int freq_idx = (global_idx < half_dim) ? global_idx : global_idx - half_dim;
-    
-    const double exponent = -(double)freq_idx * log(10000.0) / (half_dim - 1);
-    const double freq = exp(exponent);
-    const double angle = (double)t * freq;
+    const unsigned long long idx = threadIdx.x + blockDim.x * blockIdx.x;
+    const unsigned long long total = (unsigned long long)batch * channel * height * width;
+    if(idx >= (total >> 1)) return;
+    const unsigned int half_width = width >> 1;
+    const unsigned long long half_out = (unsigned long long)height * half_width;
+    const unsigned int b_idx = idx / (channel * half_out);
+    const unsigned int c_idx = (idx / half_out) % channel;
+    const unsigned int h_idx = (idx / half_width) % height;
+    const unsigned int p_idx = idx % half_width;
 
-    if(global_idx < half_dim) {
-        X[global_idx] = (float)cos(angle);
-    } else {
-        X[global_idx] = (float)sin(angle);
+    const unsigned long long row = ((unsigned long long)b_idx * channel + c_idx) * height + h_idx;
+    const unsigned long long g0 = row * (unsigned long long)width + 2ull * p_idx;
+    const unsigned long long g1  = g0 + 1ull;
+
+    const float inv_freq = powf(10, -8.0 * (float)p_idx / (float)width);
+    const float theta = (float)(h_idx + offset - 1) * inv_freq; // 1 based indexing for offset
+    float s,c;
+    sincosf(theta, &s, &c);
+    const float x0 = X[g0], x1 = X[g1];
+    if(!deriv)
+    {
+        Y[g0] = x0 * c - x1 * s;
+        Y[g1] = x0 * s + x1 * c;
     }
+    else
+    {
+        Y[g0] += x0 * c + x1 * s;
+        Y[g1] += x1 * c - x0 * s;
+    }
+
+}
+
+__global__ void PEncoding(float* __restrict__ X, const float* batched_t, const unsigned int batch, const unsigned int t_dim, const unsigned long long  total_size)
+{
+    const unsigned long long global_idx = threadIdx.x + blockDim.x * blockIdx.x;
+    if(global_idx >= total_size) return;
+
+    const unsigned int b_idx = global_idx / t_dim;
+    const unsigned int l_idx = global_idx % t_dim;
+
+    const int half_dim = t_dim / 2;
+    const int freq_idx = (l_idx < half_dim) ? l_idx : l_idx - half_dim;
+    
+    const float exponent = -(float)freq_idx * logf(10000.0) / (half_dim - 1);
+    const float freq = expf(exponent);
+    const float angle = (float)batched_t[b_idx] * freq;
+    const float cos_angle = cosf(angle);
+    const float sin_angle = sinf(angle);
+    X[global_idx] = (l_idx < half_dim) ? cos_angle : sin_angle;
 }
 
 __global__ void MatPEncoding(const float* __restrict__ X, float* __restrict__ output, const int batch, const int row, const int col, const int total, const int start_idx)
@@ -168,25 +202,21 @@ __global__ void MatPEncoding(const float* __restrict__ X, float* __restrict__ ou
     const unsigned long long global_idx = threadIdx.x + blockDim.x * blockIdx.x;
     if(global_idx >= total) return;
     
-    const int pos_idx = (global_idx % (row * col)) / col  + start_idx;
+    const int pos_idx = (global_idx % (row * col)) / col  + (start_idx - 1);
     const int dim_idx = global_idx % col;
     const int i = dim_idx / 2;
 
-    const double exponent = (2.0 * i) / col;
-    const double freq = 1.0 / pow(10000.0, exponent);
-    const double angle = (double)pos_idx * freq;
-
-    if(dim_idx % 2 == 0) {
-        output[global_idx] = X[global_idx] + (float)sin(angle);
-    } else {
-        output[global_idx] = X[global_idx] + (float)cos(angle);
-    }
-
+    const float exponent = (2.0 * i) / col;
+    const float freq = 1.0 / powf(10000.0, exponent);
+    const float angle = (float)pos_idx * freq;
+    const float cos_angle = cosf(angle);
+    const float sin_angle = sinf(angle);
+    output[global_idx] = X[global_idx] + ((dim_idx % 2 == 0) ? sin_angle : cos_angle);
 }
 
 __global__ void bmm(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c, 
                     const int batch_size, const int m, const int n, const int p, const int backward, 
-                    const int A, const int B, const int C, const float scale) //has atomic
+                    const int A, const int B, const int C, const float scale) 
 {
     int batch_idx = blockIdx.z;
     if (batch_idx >= batch_size) return;
@@ -666,6 +696,17 @@ __global__ void InstanceMean(const float* __restrict__ data, float* __restrict__
     } 
 }
 
+__global__ void VectorMean(const float* __restrict__ data, float* __restrict__ mean,
+                            const int batch, const int channels, const int row, const int col, const bool scale)
+{
+    const int vec_idx = blockIdx.x;     
+    const int lane    = threadIdx.x;   
+    const int base    = vec_idx * col;
+    float sum = 0.0f;
+    for (int i = lane; i < col; i += 32) sum += data[base + i];
+    sum = warpReduceSum(sum);
+    if (lane == 0) mean[vec_idx] = scale ? sum / col : sum;
+}
 
 __global__ void LayerStd(const float* __restrict__ data, const float* __restrict__ mean, float* __restrict__ std,
                          const int batch, const int channels, const int row, const int col)
@@ -790,6 +831,23 @@ __global__ void InstanceStd(const float* __restrict__ data, const float* __restr
     if (tid == 0) std[out_idx] = smem[0];
 }
 
+__global__ void VectorStd(const float* __restrict__ data, const float* __restrict__ mean, float* __restrict__ std,
+                           const int batch, const int channels, const int row, const int col)
+{
+    const int vec_idx = blockIdx.x;
+    const int lane     = threadIdx.x;
+    const int base      = vec_idx * col;
+    const float mu       = mean[vec_idx];
+
+    float sum = 0.0f;
+    for (int i = lane; i < col; i += 32)
+    {
+        const float diff = data[base + i] - mu;
+        sum += diff * diff;
+    }
+    sum = warpReduceSum(sum);
+    if (lane == 0) std[vec_idx] = sum;  
+}
 
 __global__ void LNorm(float* __restrict__ data, const float* __restrict__ mean, const float*  __restrict__ std,
                       const int batch,const int channels, const int row,const int col,const float gamma,
@@ -845,15 +903,26 @@ __global__ void INorm(float* __restrict__ data, const float* __restrict__ mean, 
     data[global_idx] = gamma*((data[global_idx] - mean[batch_idx*channels+channel_idx])* rsqrtf((1.0f/out_size)*std[batch_idx*channels+channel_idx] + epsilon)) + beta;
 }
 
+__global__ void VNorm(float* __restrict__ data, const float* __restrict__ mean, const float* __restrict__ std,
+                       const int batch, const int channels, const int row, const int col,
+                       const float gamma, const float beta, const float epsilon)
+{
+    const unsigned long long global_idx = threadIdx.x + blockDim.x * blockIdx.x;
+    const unsigned long long total = (unsigned long long)batch * channels * row * col;
+    if (global_idx >= total) return;
+    const int vec_idx = global_idx / col;
+    data[global_idx] = gamma * ((data[global_idx] - mean[vec_idx]) * rsqrtf((1.0f / col) * std[vec_idx] + epsilon)) + beta;
+}
+
 
 __global__ void LayerBackward(float* __restrict__ igrad, const float* __restrict__ node, const float* __restrict__ ngrad, 
                               const float* __restrict__ ggamma, const float* __restrict__ ggammanode, const float* __restrict__ variance, 
                               const float gamma, const float epsilon, const int batch, const int channels, const int row, const int col)
 {
     const unsigned long long global_idx = threadIdx.x + blockDim.x * blockIdx.x;
-    if(global_idx >=batch*row*col) return;
+    if(global_idx >=batch*channels*row*col) return;
     const int out_size = row*col;
-    const int batch_idx = (global_idx / out_size);
+    const int batch_idx = global_idx / (channels * out_size);
     const int N = channels * out_size; 
     
     const float std_inv = rsqrtf(variance[batch_idx] / N + epsilon);
@@ -913,6 +982,21 @@ __global__ void InstanceBackward(float* __restrict__ igrad, const float* __restr
 
 }
 
+__global__ void VectorBackward(float* __restrict__ igrad, const float* __restrict__ node, const float* __restrict__ ngrad,
+                                const float* __restrict__ ggamma, const float* __restrict__ ggammanode, const float* __restrict__ variance,
+                                const float gamma, const float epsilon, const int batch, const int channels, const int row, const int col)
+{
+    const unsigned long long global_idx = threadIdx.x + blockDim.x * blockIdx.x;
+    const unsigned long long total = (unsigned long long)batch * channels * row * col;
+    if (global_idx >= total) return;
+
+    const int vec_idx = global_idx / col;
+    const int N = col;
+
+    const float std_inv = rsqrtf(variance[vec_idx] / N + epsilon);
+    igrad[global_idx] += std_inv * (gamma * ngrad[global_idx] - (ggamma[vec_idx] / N) - node[global_idx] * (ggammanode[vec_idx] / N));
+}
+
 
 __global__ void LayerMeanGrad(const float* __restrict__ ngrad, float* __restrict__ igrad, const int batch, const int channels, const int row, const int col)
 {
@@ -933,6 +1017,7 @@ __global__ void BatchMeanGrad(const float* __restrict__ ngrad, float* __restrict
     const int channel_idx = (global_idx / out_size) % channels;
     igrad[global_idx] += ngrad[channel_idx] / N;
 }
+
 
 __global__ void dropoutKernel(const float* __restrict__ data, float* __restrict__ mask, float* __restrict__ output, const unsigned long long size, const float p, const uint64_t seed, const int deriv)
 {
@@ -1545,7 +1630,7 @@ __global__ void KeyUpdate(float* __restrict__ EmbedSpace, const float* __restric
     const unsigned int dim_idx = key_row  % embed_dim;
     const int key = keys[batch_idx * max_clen + token_idx];
     if(key == INT_MIN || key < 0) return;
-    EmbedSpace[key * embed_dim + dim_idx] += -lr * grad[global_idx];
+    atomicAdd(&EmbedSpace[key * embed_dim + dim_idx], -lr * grad[global_idx]);
 }
 
 __global__ void OneHotEmbeddings(float* __restrict__ output,const int* __restrict__ keys,int clen,int max_clen,int vocab_size, const unsigned long long total_size)
@@ -1642,6 +1727,27 @@ __global__ void broadcast_add_backward(const float* __restrict__ grad_out, float
     grad_B[global_idx] += sum;
 }
 
+__global__ void broadcast_mul_general(const float* __restrict__ X, const float* __restrict__ bias, float* __restrict__ output, 
+                                      const int batch_size, const int channels, const int a, const int b, const int c, const int d)
+{
+    const unsigned long long global_idx = threadIdx.x + blockIdx.x * blockDim.x; 
+    const int output_size = a * b;
+    if(global_idx >= batch_size * channels * output_size) return;
+    
+    const int batch_idx = global_idx / (channels * output_size);
+    const int channel_idx = (global_idx / output_size) % channels;
+    const int spatial_idx = global_idx % output_size;
+    const int row = spatial_idx / b;
+    const int col = spatial_idx % b;
+    
+    // Map to B's spatial dimensions (with broadcasting)
+    const int b_row = (c == 1) ? 0 : (row * c / a);  // If c=1, always use row 0
+    const int b_col = (d == 1) ? 0 : (col * d / b);  // If d=1, always use col 0
+    const int b_idx = batch_idx * channels * c * d + channel_idx * c * d + b_row * d + b_col;
+    
+    output[global_idx] = X[global_idx] * bias[b_idx];
+}
+
 __global__ void transpose(const float* __restrict__ X, float* __restrict__ output, const int batch_size, const int channels, 
                           const int row, const int col, const int indicator)
 {
@@ -1658,13 +1764,15 @@ __global__ void transpose(const float* __restrict__ X, float* __restrict__ outpu
     else output[bc_idx * input_size + transposed] += X[global_idx];
 }
 
-__global__ void broadcast_add(const float* __restrict__ X, const float* __restrict__ bias, float* __restrict__ output, const int batch_size, const int kernels, const int row, const int col)
+__global__ void broadcast_channel_add(const float* __restrict__ X, const float* __restrict__ bias, float* __restrict__ output, 
+    const unsigned int batch, const unsigned int channels, const unsigned int row, const unsigned int col)
 {
     const unsigned long long global_idx = threadIdx.x + blockIdx.x * blockDim.x; 
-    const int output_size = row * col;
-    if(global_idx >= batch_size * kernels * output_size){return;}
-    const int matrix =  (global_idx / output_size) % kernels;
-    output[global_idx] = X[global_idx] + bias[matrix];
+    const unsigned long long output_size = row * col;
+    if(global_idx >= batch * channels * output_size){return;}
+    const unsigned int b_idx = global_idx / (channels * output_size); 
+    const unsigned int c_idx = (global_idx / output_size) % channels;
+    output[global_idx] = X[global_idx] + bias[b_idx * channels + c_idx];
 }
 
 __global__ void Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned long long total)
@@ -1681,13 +1789,36 @@ __global__ void Scale_Write(const float* __restrict__ X, float* __restrict__ Y, 
     Y[idx] = scale * X[idx];
 }
 
-__global__ void AccumulateBC(const float* __restrict__ X, const float* __restrict__ scale, float* __restrict__ Y, const int B, const int C, const int H, const int W)
+__global__ void Scale_Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned long long total, const float* scale)
+{
+    const unsigned long long idx = threadIdx.x  + blockDim.x * blockIdx.x;
+    if(idx >= total) return;
+    Y[idx] = scale[0] * X[idx];
+}
+
+__global__ void Scale_Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned int batch, const unsigned long long total, const float* scale)
+{
+    const unsigned long long idx = threadIdx.x  + blockDim.x * blockIdx.x;
+    if(idx >= total) return;
+    const unsigned int b =  (idx * batch) / (total);
+    Y[idx] = scale[b] * X[idx];
+}
+
+__global__ void AccumulateBC(const float* __restrict__ X, const float* __restrict__ scale, float* __restrict__ Y, const unsigned int B, const unsigned int C, const unsigned int H, const unsigned int W)
 {
     const unsigned long long idx = threadIdx.x + blockDim.x * blockIdx.x;
     const unsigned long long total = (unsigned long long) B * C * H * H;
     if (idx >= total){return;}
-    const int bc_idx = idx / (H*W);
+    const int bc_idx = idx / (H*H);
     Y[idx] +=  scale[bc_idx] *X[idx];
+}
+
+__global__ void AccumulateB(const float* __restrict__ X, float* __restrict__ Y, const float* scale, const unsigned int batch, const unsigned long long total)
+{
+    const unsigned long long idx = threadIdx.x  + blockDim.x * blockIdx.x;
+    if(idx >= total) return;
+    const unsigned int b =  (idx * batch) / (total);
+    Y[idx] += scale[b] * X[idx];
 }
 
 __global__ void Accumulate(const float* __restrict__ X, float* __restrict__ Y, const unsigned long long total_size, const double scale)
@@ -1731,6 +1862,31 @@ __global__ void Update(float* __restrict__ output, const float* __restrict__ gra
     output[global_idx] -= g;
 }
 
+__global__ void batch_channel_squeeze(const float* __restrict__ X, float* __restrict__ average, const unsigned int batch, const unsigned int depth, const unsigned int a, const unsigned int b)
+{
+    __shared__ float smem[THREADSPERBLOCK];
+
+    const int channel_idx = blockIdx.x;
+    const int batch_idx   = blockIdx.y;
+    const int spatial      = a * b;
+    const int tid          = threadIdx.x;
+
+    const float* X_ptr = X + batch_idx * depth * spatial + channel_idx * spatial;
+
+    float sum = 0.0f;
+    for (int s = tid; s < spatial; s += blockDim.x) sum += X_ptr[s];
+
+    smem[tid] = sum;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1)
+    {
+        if (tid < s) smem[tid] += smem[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0) average[batch_idx * depth + channel_idx] += smem[0];
+}
+
 __global__ void Channel_Squeeze1D(const float* __restrict__ X, float* __restrict__ average,
                                    const int batch, const int depth, const int a, const int b)
 {
@@ -1762,14 +1918,15 @@ __global__ void Channel_Squeeze1D(const float* __restrict__ X, float* __restrict
 
 __global__ void Sqrt_Scale(double* __restrict__ X, const double scale, const int type)
 {
-    int global_idx = threadIdx.x+blockDim.x*blockIdx.x;
-    if(global_idx == 0 && X[0] == X[0])
+    const unsigned int idx = threadIdx.x + blockDim.x * blockIdx.x; 
+    if(idx == 0 && X[0] == X[0])
     {
         const double curr = sqrt(X[0]);
         if (type == 0) X[0] = (curr > 1.0) ? curr * scale : scale;
-        else X[0] = (curr > 1.0) ? curr / scale : (double)1.0f / scale;
+        else X[0] = (curr > 1.0) ? curr / scale : 1.0 / scale;
     }
-    else{printf("COMPUTATIONAL ERROR: Input to SQRTSCALE is nan");return;}
+    
+    else printf("COMPUTATIONAL ERROR: Input to SQRTSCALE is nan");
 }
 
 __global__ void mse_kernel(const float* __restrict__ X, const float* __restrict__ target, const float* __restrict__ grad, float* __restrict__ output, const unsigned long long total, const bool last, const bool deriv) 
@@ -1807,32 +1964,32 @@ __global__ void e_kernel(const float* __restrict__ X, const float* __restrict__ 
 
 __global__ void scalar_mse_kernel(const float* __restrict__ X, const float* __restrict__ target, float*__restrict__ output, const unsigned long long total)
 {
-    __shared__ double smem[THREADSPERBLOCK];
+    __shared__ float smem[THREADSPERBLOCK];
     const unsigned long long gid = threadIdx.x + (unsigned long long)blockIdx.x * blockDim.x;
-    double val = 0.0;
-    if (gid < total) { double d = (double)target[gid] - (double)X[gid]; val = d * d; }
+    float val = 0.0f;
+    if (gid < total) { float d = (float)target[gid] - (float)X[gid]; val = d * d; }
     val = block_reduce_sum(val, smem);
-    if (threadIdx.x == 0) atomicAdd(output, (float)(val / (double)total));
+    if (threadIdx.x == 0) atomicAdd(output, (float)(val / (float)total));
 }
 
 __global__ void scalar_ce_kernel(const  float* __restrict__ X, const float* __restrict__ target, float*__restrict__ output, const unsigned long long total)
 {
-    __shared__ double smem[THREADSPERBLOCK];
+    __shared__ float smem[THREADSPERBLOCK];
     const unsigned long long gid = threadIdx.x + (unsigned long long)blockIdx.x * blockDim.x;
-    double val = 0.0;
-    if (gid < total) val = -(double)target[gid] * log((double)X[gid] + 1e-27);
+    float val = 0.0f;
+    if (gid < total) val = -(float)target[gid] * logf((float)X[gid] + 1e-27f);
     val = block_reduce_sum(val, smem);
-    if (threadIdx.x == 0) atomicAdd(output, (float)(val / (double)total));
+    if (threadIdx.x == 0) atomicAdd(output, (float)(val / (float)total));
 }
 
 __global__ void scalar_e_kernel( const  float* __restrict__ X, float* __restrict__ output, const int batch, const unsigned long long total)
 {
-    __shared__ double smem[THREADSPERBLOCK];
+    __shared__ float smem[THREADSPERBLOCK];
     const unsigned long long gid = threadIdx.x + (unsigned long long)blockIdx.x * blockDim.x;
-    double val = 0.0;
-    if (gid < total) { double x = (double)X[gid]; val = -x * log(x + 1e-27f); }
+    float val = 0.0f;
+    if (gid < total) { float x = (float)X[gid]; val = -x * logf(x + 1e-27f); }
     val = block_reduce_sum(val, smem);
-    if (threadIdx.x == 0) atomicAdd(output, (float)(val / (double)batch));
+    if (threadIdx.x == 0) atomicAdd(output, (float)(val / (float)batch));
 }
 
 __global__ void deriv_mse_kernel(const float* __restrict__ X, const float* __restrict__ target, const float* __restrict__ grad, float* __restrict__ output, const unsigned long long total,const bool last, const bool full) 
@@ -1856,7 +2013,6 @@ __global__ void deriv_ce_kernel(const float* __restrict__ X, const float* __rest
     const unsigned long long idx = full ? global_idx : 0;
     if(last) output[global_idx] -=  (tar / (x_val + 1e-27f)) / (float)total;
     else output[global_idx] -=  (tar*grad[idx] / (x_val + 1e-27f)) / (float)total;
-
 }
 
 __global__ void deriv_e_kernel(const float* __restrict__ X, const float* __restrict__ grad, float* __restrict__ output, const int batch, const unsigned long long total, const bool last, const bool full) 
@@ -1871,12 +2027,12 @@ __global__ void deriv_e_kernel(const float* __restrict__ X, const float* __restr
 
 __global__ void idx_mse_kernel(const float* __restrict__ X, const float* __restrict__ target, const float* __restrict__ t_idx, float* __restrict__ out, const int batch, const int col)
 {
-    __shared__ double smem[THREADSPERBLOCK];
+    __shared__ float smem[THREADSPERBLOCK];
     const unsigned long long gid = threadIdx.x + (unsigned long long)blockIdx.x * blockDim.x;
-    double val = 0.0;
-    if (gid < batch) { double d = (double)target[gid] - (double)X[gid * col + (int)t_idx[gid]]; val = d * d; }
+    float val = 0.0f;
+    if (gid < batch) { float d = (float)target[gid] - (float)X[gid * col + (int)t_idx[gid]]; val = d * d; }
     val = block_reduce_sum(val, smem);
-    if (threadIdx.x == 0) atomicAdd(out, (float)(val / (double)batch));
+    if (threadIdx.x == 0) atomicAdd(out, (float)(val / (float)batch));
 }
 
 __global__ void idx_mse_backward(const float* __restrict__ X, const float* __restrict__ target, const float* __restrict__ t_idx, const float* __restrict__ grad, float* __restrict__ out, const int batch, const int col, const bool last, const bool full)
@@ -1923,17 +2079,20 @@ __global__ void StdDeNorm(float* __restrict__ X, const float img_max, const floa
     X[idx] = fmaxf(0.0f, fminf(255.0f, val));
 }
 
-__global__ void AddNoise(float* __restrict__ X, float* __restrict__ noise, const int t, const int T, const unsigned long long total_size)
+__global__ void AddNoise(float* __restrict__ X, const float* __restrict__ noise, const float* __restrict__ t, const int T, 
+const unsigned int batch, const unsigned long long total_size)
 {   
 
     const unsigned long long global_idx = threadIdx.x + blockDim.x * blockIdx.x;
     if(global_idx >= total_size){return;}
-    const double s = 0.008;
-    const double t_scale = ((double)t / T) + s;
-    const double cost_t = cos((t_scale / (1.0+s))*PIBY2);
-    const double cost_t_b = cos((s / (1.0 + s))*PIBY2);
-    const double alpha = (cost_t* cost_t) / (cost_t_b*cost_t_b);  
-    const double root_beta = sqrt(1.0 - alpha);  
+    const unsigned long long rem = total_size / batch;
+    const unsigned long long b_idx = global_idx / rem;
+    const float s = 0.008;
+    const float t_scale = (t[b_idx] / (float)T) + s;
+    const float cost_t = cos((t_scale / (1.0f+s))*PIBY2);
+    const float cost_t_b = cos((s / (1.0f + s))*PIBY2);
+    const float alpha = (cost_t* cost_t) / (cost_t_b*cost_t_b);  
+    const float root_beta = sqrt(1.0f - alpha);  
     X[global_idx]  = sqrt(alpha)*X[global_idx] + root_beta * noise[global_idx];
 }
 
@@ -2113,8 +2272,8 @@ __global__ void natural_logarithm(const float* __restrict__ data, const float* _
 {
     const unsigned long long global_idx = threadIdx.x + blockDim.x *blockIdx.x;
     if(global_idx >= total_size) return;
-    if(deriv == 1) output[global_idx] += surrogate_deriv[global_idx] / data[global_idx];
-    else{ output[global_idx] = logf(data[global_idx]);}
+    if(deriv == 1) output[global_idx] += surrogate_deriv[global_idx] / (data[global_idx] + 1e-27f);
+    else{ output[global_idx] = logf(data[global_idx] + 1e-27f);}
 }
 
 __global__ void exponentiate(const float* __restrict__ data, float* __restrict__ output, const float* __restrict__ maxArr,
@@ -2128,7 +2287,9 @@ __global__ void exponentiate(const float* __restrict__ data, float* __restrict__
     const unsigned int c  = (idx % (row * col)) % col;
 
     const unsigned int arr_idx = (type == 0) ? bc * row + r : bc * col + c;
-    output[idx] = expf(data[idx] - maxArr[arr_idx]);
+    const float value = data[idx] - maxArr[arr_idx];
+    if(value > 88.72f) printf("Overflow about to occur in exponentiation kernel: %f", value);
+    output[idx] = expf(value);
 }
 
 __global__ void exponentiateM(const float* __restrict__ data, float* __restrict__ output, const float* __restrict__ maxArr, const int channels, const int row, const int col, const int type, const unsigned long long total_size)
@@ -2293,6 +2454,15 @@ __global__ void GatherEmbeddings(float* __restrict__ output,const float* __restr
     } else {
         output[global_idx] = EmbedSpace[key * embed_dim + dim_idx];
     }
+}
+
+__global__ void GatherKeys(float* __restrict__ output, const int* __restrict__ keys, int c, int max_c, const unsigned long long total)
+{
+    const unsigned long long idx = threadIdx.x + blockIdx.x * blockDim.x;
+    if(idx >= total) return;
+    const unsigned int b_idx = idx / c;
+    const unsigned int c_idx = idx % c;
+    output[idx] = keys[b_idx * max_c + c_idx];
 }
 
 __global__ void TopKSampleKernel(const float* __restrict__ arr, int* __restrict__ out_idx, const int size, const int k, const float rand_val)
@@ -2639,9 +2809,9 @@ __global__ void scalar_diagonal_product(const float* __restrict__ A, float* __re
     const unsigned long long idx = threadIdx.x + (unsigned long long)blockIdx.x * blockDim.x;
     const unsigned long long total = (unsigned long long)B * C;
     if (idx >= total) return;
-    double val = 1.0f;
-    for(int i = 0; i < H; ++i) val *= (double)A[idx * H * H + i * H + i];
-    output[idx] = (float)val;
+    float val = 1.0f;
+    for(int i = 0; i < H; ++i) val *= A[idx * H * H + i * H + i];
+    output[idx] = val;
 }
 
 __global__ void upper_triangular_factorization(float* __restrict__ U, const int batch, const int channels, const int H, const int W)
@@ -2918,7 +3088,6 @@ __global__ void frechet_preparation(const float* __restrict__ X, const float* __
     const unsigned int w_idx = (idx % mat_size) % (2*H);
 
     const unsigned long long base = (unsigned long long)b_idx*C*H*H + (unsigned long long)c_idx*H*H;
-
     if (h_idx < H && w_idx < H) {
         // A_00 = X^T
         dX[idx] = X[base + w_idx*H + h_idx];
@@ -2942,7 +3111,6 @@ __global__ void collect_frechet(const float* __restrict__ dY, float* __restrict_
     const unsigned long long idx = threadIdx.x + blockDim.x * blockIdx.x;
     const unsigned long long total = (unsigned long long)B*C*H*H;
     if(idx >= total) return;
-
     const unsigned long long mat_size = H*H;
     const unsigned int b_idx = idx / (C*H*H);
     const unsigned int c_idx = (idx / mat_size) % C;
@@ -2951,3 +3119,167 @@ __global__ void collect_frechet(const float* __restrict__ dY, float* __restrict_
     const unsigned long long ndx = b_idx*4ULL*C*H*H + c_idx*4ULL*H*H + h_idx*(2ULL*H) + (H + w_idx);
     dX[idx] += dY[ndx];
 }
+
+
+
+// ================== Image Stuff ================== //
+
+// ============================================================================
+// GenerateGrid + GridSample
+// Conventions matched to Channel_Concat/CopyConcat:
+//   - flat 1D index, bounds check, batch/channel/row/col decomposition
+//   - THREADSPERBLOCK launch config
+//   - backward uses atomicAdd because border-padding clamps multiple
+//     output taps onto the same input texel (and every channel shares
+//     the same grid location, so grad_grid also needs atomics)
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Device helpers
+// ---------------------------------------------------------------------------
+
+// Un-normalizes a coordinate in [-1, 1] to a pixel-space float coordinate.
+// align_corners = true:  -1 -> 0, 1 -> size-1   (corners of extreme pixels)
+// align_corners = false: -1 -> -0.5, 1 -> size-0.5 (pixel-center convention,
+//                         this is what LIIF/most SR papers use)
+__device__ __forceinline__ float GridUnnormalize(float coord, int size, bool align_corners)
+{
+    if (align_corners) return ((coord + 1.0f) * 0.5f) * (size - 1);
+    else                return ((coord + 1.0f) * size - 1.0f) * 0.5f;
+}
+
+__device__ __forceinline__ int ClampInt(int v, int lo, int hi){return v < lo ? lo : (v > hi ? hi : v);}
+
+__global__ void GenerateGridKernel(float* __restrict__ grid_out, const int H, const int W)
+{
+    const unsigned long long global_idx = threadIdx.x + blockDim.x * (unsigned long long)blockIdx.x;
+    const int N = H * W;
+    if (global_idx >= (unsigned long long)N) return;
+
+    const int row = global_idx / W;
+    const int col = global_idx % W;
+
+    // pixel-center coords: sample position of pixel i out of W is (2i+1)/W - 1
+    const float x = (2.0f * col + 1.0f) / W - 1.0f;
+    const float y = (2.0f * row + 1.0f) / H - 1.0f;
+
+    grid_out[global_idx * 2 + 0] = x; // x first (matches grid_sample's [...,0]=x,[...,1]=y)
+    grid_out[global_idx * 2 + 1] = y;
+}
+
+
+__global__ void GridSampleBilinearForward(
+    const float* __restrict__ input,
+    const float* __restrict__ grid,
+    float* __restrict__ output,
+    const int batch, const int channels, const int Hf, const int Wf, const int N,
+    const bool align_corners)
+{
+    const unsigned long long global_idx = threadIdx.x + blockDim.x * (unsigned long long)blockIdx.x;
+    const unsigned long long total = (unsigned long long)batch * channels * N;
+    if (global_idx >= total) return;
+
+    const int n_idx = global_idx % N;
+    const int c_idx = (global_idx / N) % channels;
+    const int b_idx = global_idx / ((unsigned long long)channels * N);
+
+    const float gx = grid[(b_idx * N + n_idx) * 2 + 0];
+    const float gy = grid[(b_idx * N + n_idx) * 2 + 1];
+
+    const float ix = GridUnnormalize(gx, Wf, align_corners);
+    const float iy = GridUnnormalize(gy, Hf, align_corners);
+
+    const int ix0 = (int)floorf(ix);
+    const int iy0 = (int)floorf(iy);
+    const int ix1 = ix0 + 1;
+    const int iy1 = iy0 + 1;
+
+    const float wx1 = ix - ix0;
+    const float wx0 = 1.0f - wx1;
+    const float wy1 = iy - iy0;
+    const float wy0 = 1.0f - wy1;
+
+    const int ix0c = ClampInt(ix0, 0, Wf - 1);
+    const int ix1c = ClampInt(ix1, 0, Wf - 1);
+    const int iy0c = ClampInt(iy0, 0, Hf - 1);
+    const int iy1c = ClampInt(iy1, 0, Hf - 1);
+
+    const float* in_bc = input + ((unsigned long long)b_idx * channels + c_idx) * Hf * Wf;
+
+    const float v00 = in_bc[iy0c * Wf + ix0c];
+    const float v01 = in_bc[iy0c * Wf + ix1c];
+    const float v10 = in_bc[iy1c * Wf + ix0c];
+    const float v11 = in_bc[iy1c * Wf + ix1c];
+
+    output[global_idx] = v00 * wy0 * wx0 + v01 * wy0 * wx1
+                        + v10 * wy1 * wx0 + v11 * wy1 * wx1;
+}
+
+__global__ void GridSampleBilinearBackward(
+    const float* __restrict__ input,
+    const float* __restrict__ grid,
+    const float* __restrict__ grad_output,
+    float* __restrict__ grad_input,
+    float* __restrict__ grad_grid, // nullable
+    const int batch, const int channels, const int Hf, const int Wf, const int N,
+    const bool align_corners)
+{
+    const unsigned long long global_idx = threadIdx.x + blockDim.x * (unsigned long long)blockIdx.x;
+    const unsigned long long total = (unsigned long long)batch * channels * N;
+    if (global_idx >= total) return;
+
+    const int n_idx = global_idx % N;
+    const int c_idx = (global_idx / N) % channels;
+    const int b_idx = global_idx / ((unsigned long long)channels * N);
+
+    const float gx = grid[(b_idx * N + n_idx) * 2 + 0];
+    const float gy = grid[(b_idx * N + n_idx) * 2 + 1];
+
+    const float ix = GridUnnormalize(gx, Wf, align_corners);
+    const float iy = GridUnnormalize(gy, Hf, align_corners);
+
+    const int ix0 = (int)floorf(ix);
+    const int iy0 = (int)floorf(iy);
+    const int ix1 = ix0 + 1;
+    const int iy1 = iy0 + 1;
+
+    const float wx1 = ix - ix0;
+    const float wx0 = 1.0f - wx1;
+    const float wy1 = iy - iy0;
+    const float wy0 = 1.0f - wy1;
+
+    const int ix0c = ClampInt(ix0, 0, Wf - 1);
+    const int ix1c = ClampInt(ix1, 0, Wf - 1);
+    const int iy0c = ClampInt(iy0, 0, Hf - 1);
+    const int iy1c = ClampInt(iy1, 0, Hf - 1);
+
+    const float go = grad_output[global_idx];
+
+    float* gin_bc = grad_input + ((unsigned long long)b_idx * channels + c_idx) * Hf * Wf;
+
+    atomicAdd(&gin_bc[iy0c * Wf + ix0c], go * wy0 * wx0);
+    atomicAdd(&gin_bc[iy0c * Wf + ix1c], go * wy0 * wx1);
+    atomicAdd(&gin_bc[iy1c * Wf + ix0c], go * wy1 * wx0);
+    atomicAdd(&gin_bc[iy1c * Wf + ix1c], go * wy1 * wx1);
+
+    if (grad_grid != nullptr)
+    {
+        const float* in_bc = input + ((unsigned long long)b_idx * channels + c_idx) * Hf * Wf;
+        const float v00 = in_bc[iy0c * Wf + ix0c];
+        const float v01 = in_bc[iy0c * Wf + ix1c];
+        const float v10 = in_bc[iy1c * Wf + ix0c];
+        const float v11 = in_bc[iy1c * Wf + ix1c];
+
+        // d(val)/d(ix), d(val)/d(iy) from the bilinear weights
+        const float dval_dix = wy0 * (v01 - v00) + wy1 * (v11 - v10);
+        const float dval_diy = wx0 * (v10 - v00) + wx1 * (v11 - v01);
+
+        // chain rule through GridUnnormalize: d(ix)/d(gx), d(iy)/d(gy)
+        const float dix_dgx = align_corners ? (Wf - 1) * 0.5f : Wf * 0.5f;
+        const float diy_dgy = align_corners ? (Hf - 1) * 0.5f : Hf * 0.5f;
+
+        atomicAdd(&grad_grid[(b_idx * N + n_idx) * 2 + 0], go * dval_dix * dix_dgx);
+        atomicAdd(&grad_grid[(b_idx * N + n_idx) * 2 + 1], go * dval_diy * diy_dgy);
+    }
+}
+

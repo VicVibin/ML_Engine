@@ -1,14 +1,7 @@
 #pragma once
 #include "dataloader.h"
 
-struct BatchTexts
-{
-    BatchText encoder;
-    BatchText decoder;
-    BatchText target;
 
-    BatchTexts(int batch_size,int clen):encoder(batch_size,Text(clen+1)),decoder(batch_size,Text(clen+1)),target(batch_size,Text(clen+1)){}
-};
 
 class TextProcessor {
 public:

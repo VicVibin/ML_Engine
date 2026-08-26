@@ -44,10 +44,11 @@ struct NodeBackProp
     std::function<void()> free;
     std::function<void()> zero_grad;
     std::function<void()> serious_free;
-    std::function<void(const float lr, const bool adamw)> updateParams;
+    std::function<void(const float lr, const bool adamw, const bool show)> updateParams;
     std::function<void(const double*)> clipnorm;
     std::function<void(double*)> accumulate;
     std::function<void(const bool full)> printparams;
+    std::function<void(unsigned long long*)> param_count;
     virtual void update(const float lr = LEARNING_RATE, const bool W = ADAMW){};
     NodeBackProp(str name, int batch, int d1, int d2, int d3, int allocation);
     void clear();
@@ -102,7 +103,7 @@ void BMinMaxNorm(const graph &X);
 void BMaxNorm(const graph & X);
 void StandardNorm(const graph &X, const float img_max=255.0f, const float mean=0.5f, const float std=0.5f);
 void StandardDeNorm(const graph &X, const float img_max=255.0f, const float mean=0.5f, const float std=0.5f);
-void prepare(const graph &base, const graph &input, const graph &target, int t, int T, const uint64_t seed);
+void prepare(const graph &base, const graph &input, const graph &target, const graph &t, int T, const uint64_t seed);
 graph_tree topological_sort(const graph& root);
 
 class GraphOperations
@@ -118,16 +119,18 @@ public:
     static double GB;
     static float loss;
 
-    void ParameterUpdate(const graph&X = nullptr, const bool show = false, const float lr = LEARNING_RATE, const bool adamw = ADAMW);
+    void ParameterUpdate(const graph&X = nullptr, const bool show = false, const float lr = LEARNING_RATE, const bool adamw = ADAMW, const bool check_nan = false);
     void forward(const graph& X = nullptr, const bool calc_loss = false, const bool show = false, const bool time = false, const bool check_nan = false);
     void backward(const graph&X = nullptr, const bool show = false, const bool time = false, const bool check_nan = false);
-    void zero_grad(const graph&X = nullptr, const bool show = false);
+    void zero_grad(const graph&X = nullptr, const bool show = false, const bool time = false);
+    void ParamCount(const graph& X = nullptr);
     void printParams(const graph&X = nullptr, const bool show = false);
     void printNodes(const graph&X = nullptr, const int show = 0);
     void clear_graph(const graph&X = nullptr, const bool show = false);
     void clean_clear_graph(const graph&X = nullptr, const bool show = false);
 
-
+    static graph Make(const str& name, const std::vector<int>& dim, const bool allocate = true);
+    static graph Constant(const float constant, const bool clearable = true);
     static graph Copy(const graph& X);
     static graph track(const graph_tree& X);
     static graph identity(const graph& X);
@@ -140,10 +143,12 @@ public:
     static graph InverseAug(const graph& X);
     static graph Inverse(const graph& X);
     static graph Determinant(const graph& X);
+    static graph RoPE(const graph& X, const int* start_idx = nullptr);
     static std::tuple<graph, graph, graph> Schurr(const graph& X);
 
     static graph GaussianNoise_like(const graph& X, const float mean, const float std);
     static graph UniformNoise_like(const graph& X, const float mean, const float std);
+    static graph Last(const graph& X);
     static graph NthRow(const graph& X, const int row);
     static graph Clamp(const graph& X, const float min, const float max);
     static graph Permute(const graph& X, int i0, int i1, int i2, int i3);
@@ -151,11 +156,15 @@ public:
     static graph Transpose(const graph& X);
     static graph HeadifytoChannel(const graph& X, const int new_channels);
     static graph DeHeadify(const graph& X);
-    static graph PositionalEncoding(const int &t, const int d_model);
-    static graph MatrixPositionalEncoding(const graph& X, const int start_idx = 0);
+    static graph PositionalEncoding(const graph &t, const int d_model);
+    static graph MatrixPositionalEncoding(const graph& X, const int* start_idx = nullptr);
     static graph Broadcast_Add(const graph& A, const graph& B);
     static graph Bias_Add(const graph& A, const graph& B);
+    static graph Broadcast_Multiply(const graph& A, const graph& B);
+    static graph Bias_Multiply(const graph& A, const graph& B);
     static graph Broadcast_Channel(const graph& A, const graph& B);
+    static graph Scalar_Multiply(const graph& input, const graph& scale, const bool last = false);
+    static graph Scalar_Add(const graph& input, const graph& scale, const bool last = false);
 
     static graph Scale(const graph& input, const float scale, const bool last = false);
     static graph StandardNorm(const graph& X, const float max = 255.f, const float mean = 0.f, const float std = 1.f);
@@ -203,18 +212,51 @@ public:
     static graph CopyConcat(const graph& input1, const graph& input2);
     static graph VecConcat(const graph_tree& inputs);
 
+    static graph GenerateGrid(const unsigned int H, const unsigned int W);
+    static graph GridSample(const graph& input1, const graph& input2, const str& mode, const str& padding_mode, const bool align_corners);
+
     static graph LAYERMEAN(const graph& X);
     static graph BATCHMEAN(const graph& X);
 
+    static graph VectorNorm(const graph& X);
     static graph LayerNorm(const graph& X);
     static graph BatchNorm(const graph& X);
     static graph GroupNorm(const graph& X, const int group=8);
     static graph InstanceNorm(const graph & X);
 };
 
-inline graph operator +(const graph &A, const graph &B) {return GraphOperations::Add(A,B);}
-inline graph operator -(const graph &A, const graph &B) {return GraphOperations::Subtract(A,B);}
-inline graph operator *(const graph &A, const graph &B) {return GraphOperations::Multiply(A,B);}
+inline bool same_dim(const graph& A, const graph &B)
+{
+    bool out = true;
+    for(int i = 0; i < 4; ++i){if(A->dim[i] != B->dim[i]) out = false;}
+    return out;
+}
+
+inline bool same_batch_then_scalar_B(const graph& A, const graph &B)
+{
+    bool out = (A->dim[0] == B->dim[0]);
+    for(int i = 1; i < 4; ++i){if(B->dim[i] != 1) out = false;}
+    return out;
+}
+
+inline graph operator +(const graph &A, const graph &B) 
+{
+    return GraphOperations::Add(A,B);
+
+}
+inline graph operator -(const graph &A, const graph &B) 
+{
+    return GraphOperations::Subtract(A,B);
+}
+
+inline graph operator *(const graph &A, const graph &B) 
+{
+    graph output;
+    if(same_batch_then_scalar_B(A,B)) return GraphOperations::Scalar_Multiply(A, B);
+    else if (same_batch_then_scalar_B(B, A)) return GraphOperations::Scalar_Multiply(B, A);
+    else return GraphOperations::Multiply(A,B);
+    return output;
+}
 
 class Linear
 { 

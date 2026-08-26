@@ -1,18 +1,38 @@
 #include "transformer.h"
+#include "text_loader.h"
+
+void AppendKV(const graph& cache, const graph& input, const int max_len)
+{
+    cache->inputs = {input};
+    cache->forward = [=]()
+    {
+        const unsigned int d2 = cache->dim[2], d3 = cache->dim[3];
+        const unsigned int offset = d2 * d3; 
+        const int tpb = THREADSPERBLOCK;
+        const int bpg = (d3+tpb-1)/tpb;
+        if(cache->dim[2] >= max_len)
+        {
+            std::cout << "Maximum Cache size reached.. any further writes will cause problems, consider increasing cache size at call \n";
+            std::exit(1);
+        }
+        Write<<<bpg,tpb>>>(input->output, cache->output + offset, d3);
+        cache->dim[2] += input->dim[2];
+        dim_equate(cache, cache);
+    };
+}
 
 KVCache::KVCache(int max_len, int hidden) : max_len(max_len), hidden(hidden) 
 {
-SafeCudaMalloc("KVCache K", K, max_len*hidden);
-SafeCudaMalloc("KVCache V", V, max_len*hidden);
+    K = GraphOperations::Make("KVCache K", {1,1,max_len, hidden});
+    V = GraphOperations::Make("KVCache V", {1,1,max_len, hidden});
 }
 
-void KVCache::init(int max_len, int hidden)
+void KVCache::free(){K->clear();V->clear();}
+void KVCache::reset()
 {
-    SafeCudaMalloc("KVCache K", K, max_len*hidden);
-    SafeCudaMalloc("KVCache V", V, max_len*hidden);
+    K->dim[2] = 0; V->dim[2] = 0;
+    K->total  = 0; V->total  = 0;
 }
-
-void KVCache::free() {cudaFree(K);cudaFree(V);}
 
 str TextualEmbedding::preprocessWord(const str& word)
 {
@@ -38,7 +58,7 @@ TextualEmbedding::TextualEmbedding(const int embed_dim, const int batch_size, co
         fillKernel<<<(MAX_BATCH_SIZE*MAX_CONTEXT_LEN+tpb-1)/tpb, tpb>>>(encoder_keys, INT_MIN, MAX_BATCH_SIZE * MAX_CONTEXT_LEN);
         fillKernel<<<(MAX_BATCH_SIZE*MAX_CONTEXT_LEN+tpb-1)/tpb, tpb>>>(decoder_keys, INT_MIN, MAX_BATCH_SIZE * MAX_CONTEXT_LEN);
         fillKernel<<<(MAX_BATCH_SIZE*MAX_CONTEXT_LEN+tpb-1)/tpb, tpb>>>(target_keys,  INT_MIN, MAX_BATCH_SIZE * MAX_CONTEXT_LEN);
-        if (for_LLM) updateVocabulary({"<START>", "<END>", "<UNK>", "<PAD>"});
+        if (for_LLM) updateVocabulary({"<START>", "<END>", "<UNK>", "<PAD>", "<MASK>"});
 };
 
 TextualEmbedding::~TextualEmbedding()
@@ -55,8 +75,6 @@ void TextualEmbedding::updateVocabulary(const Text& texts)
         @author Updates the vocabulary with new words from the input texts. 
         If new words are added, their embeddings are initialized with Gaussian noise.
         */
-        const uint64_t seed =  ((uint64_t)rd() << 32) | rd();
-
         std::vector<int> new_indices;
         for(const auto& word : texts) 
         {
@@ -73,7 +91,7 @@ void TextualEmbedding::updateVocabulary(const Text& texts)
             KeySpace[index] = word_lower;
             Vocabulary.insert(word_lower);
             new_indices.push_back(index);
-            }}
+        }}
              
 };
     
@@ -101,21 +119,18 @@ void TextualEmbedding::encodeText(const Text& texts,const str key, const int bat
     if (key == "T") fillKernel<<<(MAX_CONTEXT_LEN+tpb-1)/tpb, tpb>>>(target_keys  + offset, INT_MIN, MAX_CONTEXT_LEN);
 
     const int num_tokens = std::min((int)texts.size(), MAX_CONTEXT_LEN);
-    
     for(int i = 0; i < num_tokens; ++i)
     {
         str word_lower = preprocessWord(texts[i]);
         if (word_lower == "" || word_lower == " ") continue;
         int index = -1;
         auto it = WordSpace.find(word_lower);
-        if(it != WordSpace.end()) index = it->second;
-        //else std::cout << "Warning: Word '" << word_lower << "' not in vocabulary. Using masked value.\n";
-        if(index >= MAX_VOCAB_SIZE || index < 0) 
+        if(it == WordSpace.end()) it = WordSpace.find("UNK");
+        if(it == WordSpace.end()) 
         {
-            std::cout << "Error: Invalid index " << index << " for word: " << word_lower << "\n";
-            continue;
+            printf("UNK token met without UNK embedding, update vocabulary of the UNK token.. crashing"); exit(1);
         }
-
+        index = it->second;
         if(key == "E"){ cudaMemcpy(&encoder_keys[offset + i], &index, sizeof(int), cudaMemcpyHostToDevice); continue;}
         if(key == "D"){ cudaMemcpy(&decoder_keys[offset + i], &index, sizeof(int), cudaMemcpyHostToDevice); continue;}
         if(key == "T"){ cudaMemcpy( &target_keys[offset + i], &index, sizeof(int), cudaMemcpyHostToDevice); continue;}
@@ -204,6 +219,31 @@ void TextualEmbedding::forward(const graph&X, const str key)
         //CheckError("Forward pass - gather embeddings");
 }
 
+void TextualEmbedding::key_forward(const graph&X, const str key) 
+{
+        /*
+        @author Performs the forward pass to retrieve embeddings for the encoded texts.
+        It gathers embeddings from the embedding space based on the keys tensor and returns the output tensor matrices.
+        */
+       if(X->dim[3] > MAX_CONTEXT_LEN)
+       {
+        printf("Attempting to load more keys than available in engine.. Increase vocab size or decrease context length");
+        Dimension(X); printf("Max Context: %i", MAX_CONTEXT_LEN);
+        std::exit(1);
+       }
+
+        if(X->dim[0] > MAX_BATCH_SIZE || X->dim[3] > MAX_CONTEXT_LEN) 
+        {
+            printf("Dimension Mismatch... Received (Batch x Context): (%i, %i), Max: (%i, %i)", 
+            X->dim[0], X->dim[2], MAX_BATCH_SIZE, MAX_CONTEXT_LEN);
+            std::exit(1);
+        }
+        const int bpg = (X->total+tpb-1)/tpb;
+        if(key=="E") GatherKeys<<<bpg, tpb>>>(X->output, encoder_keys,X->dim[3],MAX_CONTEXT_LEN, X->total);
+        else         GatherKeys<<<bpg, tpb>>>(X->output, decoder_keys,X->dim[3],MAX_CONTEXT_LEN, X->total);
+        return;
+}
+
 void TextualEmbedding::rforward(const graph&X,const str key, const int start_idx)
 {
         /*
@@ -230,7 +270,7 @@ void TextualEmbedding::rforward(const graph&X,const str key, const int start_idx
         //CheckError("Forward pass - gather embeddings");
     }
         
-void TextualEmbedding::EmbeddingUpdate(const graph& X, const str key)
+void TextualEmbedding::EmbeddingUpdate(const graph& X, const str key, const float LEARNING_RATE)
 {
         /*
         @author Updates the embedding space using gradients from backpropagation. 
@@ -241,7 +281,12 @@ void TextualEmbedding::EmbeddingUpdate(const graph& X, const str key)
        if(key == "E") KeyUpdate<<<bpg,tpb>>>(EmbedSpace, X->grad, encoder_keys,X->dim[2],MAX_CONTEXT_LEN, embed_dim,LEARNING_RATE,X->total);
        if(key == "D") KeyUpdate<<<bpg,tpb>>>(EmbedSpace, X->grad, decoder_keys,X->dim[2],MAX_CONTEXT_LEN, embed_dim,LEARNING_RATE,X->total);
        //CheckError("Key Update in Embedding Space update in Textual Embedding");
-        
+
+}
+
+Text TextualEmbedding::cleanPrompt(const str& raw_text) const
+{
+    return TextProcessor{}.cleanText({raw_text});
 }
 
 void TextualEmbedding::load_replace(const str& filepath)
@@ -483,12 +528,18 @@ void TextualEmbedding::load(const str& filepath)
               << " ← '" << filepath << "'\n";
 }
 
+
 DataLoading::DataLoading(TextualEmbedding& embed_ref, const Text& db, const int batch, const int context):
     embedder(embed_ref), Database(db), batch_size(batch), context_len(context), gen(std::random_device{}())
 {
     if(batch > embedder.MAX_BATCH_SIZE || context > embedder.MAX_CONTEXT_LEN){
-        printf("Cannot load data for batches or context > embedders construct");
+        printf("Cannot load data for batches or context > embedders construct.. \n");
         printf("Requested (batch, context): (%i, %i), Maximum: (%i, %i)", batch, context, embedder.MAX_BATCH_SIZE, embedder.MAX_CONTEXT_LEN);
+    }
+    if(Database.size() < context)
+    {
+        printf("Context length is larger than your database.. Seg fault incoming \n");
+        std::exit(1);
     }
     dist = std::uniform_int_distribution<int>(0, Database.size() - context);
 }
@@ -519,7 +570,54 @@ BatchTexts DataLoading::load_data()
     }
     return batch_data;
 }
-    
+
+BatchTexts DataLoading::load_lm_data()
+{
+    /*
+    @author Decoder-only counterpart to load_data(). Builds the identical decoder/target
+    teacher-forcing pair (decoder[i+1] == target[i], shifted by one for <START>) but never
+    touches .encoder — there is no encoder in the decoder-only path, so nothing should read it.
+    */
+    BatchTexts batch_data(batch_size, context_len);
+    used_indices.clear();
+
+    for (int b = 0; b < batch_size; ++b)
+    {
+        int start_idx;
+        do {
+            start_idx = dist(gen);
+        } while (used_indices.find(start_idx) != used_indices.end());
+
+        used_indices.insert(start_idx);
+        batch_data.decoder[b][0] = START_TOKEN;
+
+        for (int i = 0; i < context_len; ++i)
+        {
+            batch_data.decoder[b][i + 1] = Database[start_idx + i];
+            batch_data.target[b][i] = Database[start_idx + i];
+        }
+        batch_data.target[b][context_len] = END_TOKEN;
+    }
+    return batch_data;
+}
+
+BatchText DataLoading::pure_data()
+{
+    BatchText batch_data(batch_size, Text(context_len));
+    used_indices.clear();
+
+    for (int b = 0; b < batch_size; ++b)
+    {
+        int start_idx;
+        do {start_idx = dist(gen);} 
+        while (used_indices.find(start_idx) != used_indices.end());
+        used_indices.insert(start_idx);
+        batch_data[b][0] = START_TOKEN;
+        for (int i = 0; i < context_len-1; ++i)batch_data[b][i + 1] = Database[start_idx + i];
+    }
+    return batch_data;
+}
+
 graph DataLoading::forward(std::shared_ptr<BatchTexts> dataset, const str type)
 {
     if (type != "E" && type != "D" && type != "T") {
@@ -549,94 +647,42 @@ graph DataLoading::forward(std::shared_ptr<BatchTexts> dataset, const str type)
     return node;
 }
 
-
-SingleHeadAttention::SingleHeadAttention(const int embed_dim, const int t_hidden, const int num_heads):
-embed_dim(embed_dim), type(type), hidden(t_hidden),
-q(embed_dim, t_hidden, "Transformer Q"), k(embed_dim, t_hidden, "Transformer K"),
-v(embed_dim, t_hidden, "Transformer V"), out(t_hidden, embed_dim, "Transformer Output"){}
-void SingleHeadAttention::save(std::ofstream& f) const {q.save(f); k.save(f); v.save(f); out.save(f);}
-void SingleHeadAttention::load(std::ifstream& f){ q.load(f); k.load(f); v.load(f);out.load(f);}   
-graph SingleHeadAttention::forward(const graph&X, const bool mask)
+graph DataLoading::forward(std::shared_ptr<BatchText> dataset)
 {
-    auto Q = q.forward(X);
-    auto K = k.forward(X);
-    auto V = v.forward(X);
-    auto scores = GraphOperations::BMMABT(Q, K);
-    auto scaled_scores = GraphOperations::Scale(scores, 1.0f / sqrtf((float)(hidden)));
-    auto attn_weights = mask ? GraphOperations::SOFTMASK(scaled_scores,1): GraphOperations::SOFTMAX(scaled_scores,1);
-    auto attn_output = GraphOperations::BMM(attn_weights, V);
-    auto output = out.forward(attn_output);
-    output->op_name = type + "Transformer Block Output";
-    return output;
+    const int B = dataset->size();
+    const int R = context_len;
+    const int col = embedder.embed_dim;
+    graph node = std::make_shared<NodeBackProp>("Word Embeddings", B, 1, R, col, 1);
+    node->inputs = {};
+    node->forward = [=]()  
+    {
+        const BatchText& data = *dataset;
+        embedder.encodeBatch(data, "E");
+        embedder.forward(node, "E");
+    };
+    node->free      = [=](){ node->clear(); };
+    node->zero_grad = [=](){ Zerograd(node); };
+    return node;
 }
-graph SingleHeadAttention::cross_forward(const graph& X, const graph& Y)
+
+graph DataLoading::key_forward(std::shared_ptr<BatchText> dataset)
 {
-    /*@author Single Head Cross attention implementation, query from X, key and value from Y*/
-    auto Q = q.forward(X);
-    auto K = k.forward(Y);
-    auto V = v.forward(Y);
-    auto scores = GraphOperations::BMMABT(Q, K);
-    auto scaled_scores = GraphOperations::Scale(scores,1.0f/sqrtf((float)(embed_dim)));
-    auto attn_weights =  GraphOperations::SOFTMASK(scaled_scores,1);
-    auto attn_output = GraphOperations::BMM(attn_weights, V); 
-    auto output = out.forward(attn_output);
-    output->op_name = " Cross SHA Block Output";
-    return output;
-}
-graph SingleHeadAttention::cached_forward(const graph& X_new, KVCache&cache, bool mask)
-{ 
-    auto K_new = k.forward(X_new);    
-    auto V_new = v.forward(X_new);
-
-    K_new->forward();
-    V_new->forward();
-
-    int offset = cache.current_len * cache.hidden;
-    const int tpb = THREADSPERBLOCK;
-    const int bpg = (cache.hidden+tpb-1)/tpb;
-    Write<<<bpg,tpb>>>(K_new->output, cache.K+offset,cache.hidden);
-    Write<<<bpg,tpb>>>(V_new->output, cache.V+offset,cache.hidden);
-    cache.current_len += K_new->dim[2];
-
-    K_new->clear();
-    V_new->clear();
-
-    graph K_full = std::make_shared<NodeBackProp>("KV_K",1,1,cache.current_len,cache.hidden,0);
-    graph V_full = std::make_shared<NodeBackProp>("KV_V",1,1,cache.current_len,cache.hidden,0);
-
-    K_full->output = cache.K;
-    V_full->output = cache.V;
-
-    // ============================= // 
-    auto Q_new  = q.forward(X_new);
-    auto scores = GraphOperations::BMMABT(Q_new, K_full);
-    auto scaled  = GraphOperations::Scale(scores, 1.0f / sqrtf((float)hidden));
-    auto weights = mask ? GraphOperations::SOFTMASK(scaled, 1) : GraphOperations::SOFTMAX(scaled, 1);
-    auto attn_out = GraphOperations::BMM(weights, V_full);
-    auto output = out.forward(attn_out);
-    output->op_name = "SHA Cached Forward";
-    return output;
-}
-graph SingleHeadAttention::cached_cross_forward(const graph& X_new, KVCache& cache)
-{
-    auto Q_new = q.forward(X_new);   
-    graph K_full = std::make_shared<NodeBackProp>("KV_K",1,1,cache.current_len,cache.hidden,0);
-    graph V_full = std::make_shared<NodeBackProp>("KV_V",1,1,cache.current_len,cache.hidden,0);
-    K_full->output = cache.K;
-    V_full->output = cache.V;
-    auto scores = GraphOperations::BMMABT(Q_new, K_full);
-    auto scaled  = GraphOperations::Scale(scores, 1.0f / sqrtf((float)hidden));
-    auto weights = GraphOperations::SOFTMASK(scaled, 1);
-    auto attn_out = GraphOperations::BMM(weights, V_full);
-    auto output = out.forward(attn_out); output->op_name = "SHA output";
-    return output;
+    const int B = dataset->size();
+    const int R = context_len;
+    graph node = GraphOperations::Make("Word Embeddings", {B,1,1,R});
+    node->forward = [=]()  
+    {
+        const BatchText& data = *dataset;
+        embedder.encodeBatch(data, "E");
+        embedder.key_forward(node, "E");
+    };
+    return node;
 }
 
 MultiHeadAttention::MultiHeadAttention(const int embed_dim, const int hidden, const int num_heads, const str& name) : 
     hidden(hidden), embed_dim(embed_dim), num_heads(num_heads), name(name),
     q(embed_dim, hidden, name + " Query"), k(embed_dim, hidden, name + " Key"),
     v(embed_dim, hidden, name + " Value"), o(hidden, embed_dim, name + " Output")
-
     {   
         if(hidden % num_heads != 0 )
         {printf("Cannot Split MHA because hidden dim: %i is not divisible by num heads: %i", hidden, num_heads);}
@@ -644,14 +690,14 @@ MultiHeadAttention::MultiHeadAttention(const int embed_dim, const int hidden, co
     } 
 void MultiHeadAttention::save(std::ofstream& f) const{q.save(f); k.save(f); v.save(f); o.save(f);}
 void MultiHeadAttention::load(std::ifstream& f)      {q.load(f); k.load(f); v.load(f); o.load(f);}
-graph MultiHeadAttention::forward(const graph& X, const bool mask) 
+graph MultiHeadAttention::forward(const graph& X, const int* pos, const bool mask) // No cache so GraphOperations is used instead of RTGraphOperations
 {
-        auto Q = GraphOperations::HeadifytoChannel(q.forward(X),num_heads); 
-        auto K = GraphOperations::HeadifytoChannel(k.forward(X),num_heads);
+        auto Q = GraphOperations::HeadifytoChannel(GraphOperations::RoPE(q.forward(X), pos),num_heads); 
+        auto K = GraphOperations::HeadifytoChannel(GraphOperations::RoPE(k.forward(X), pos),num_heads);
         auto V = GraphOperations::HeadifytoChannel(v.forward(X),num_heads); 
         auto scores = GraphOperations::BMMABT(Q, K);
         auto scaled_scores = GraphOperations::Scale(scores, 1.0f / sqrtf((float)(head_dim))); 
-        auto attn_weights = (mask && scaled_scores->dim[2] > 1) ? GraphOperations::SOFTMASK(scaled_scores,1): GraphOperations::SOFTMAX(scaled_scores,1); 
+        auto attn_weights = (mask && scaled_scores->dim[2] > 1) ? GraphOperations::SOFTMASK(scaled_scores): GraphOperations::SOFTMAX(scaled_scores); 
         auto attn_output = GraphOperations::BMM(attn_weights, V);
         auto attn_concat = GraphOperations::DeHeadify(attn_output);
         auto output = o.forward(attn_concat);  
@@ -659,69 +705,45 @@ graph MultiHeadAttention::forward(const graph& X, const bool mask)
         return output;
 
 } 
-graph MultiHeadAttention::cross_forward(const graph& X, const graph& Y)
+graph MultiHeadAttention::cross_forward(const graph& X, const graph& Y, const int* pos) // No cache so GraphOperations is used instead of RTGraphOperations
 {
-        auto Q = GraphOperations::HeadifytoChannel(q.forward(X), num_heads);
-        auto K = GraphOperations::HeadifytoChannel(k.forward(Y), num_heads);
+        auto Q = GraphOperations::HeadifytoChannel(GraphOperations::RoPE(q.forward(X), pos), num_heads);
+        auto K = GraphOperations::HeadifytoChannel(GraphOperations::RoPE(k.forward(Y), pos), num_heads);
         auto V = GraphOperations::HeadifytoChannel(v.forward(Y), num_heads);
         auto scores = GraphOperations::BMMABT(Q, K);
-        auto scaled_scores = GraphOperations::Scale(scores,1.0f/sqrtf((float)(embed_dim)));
-        auto attn_weights =  (scaled_scores->dim[2] > 1) ? GraphOperations::SOFTMASK(scaled_scores,1): GraphOperations::SOFTMAX(scaled_scores,1); 
+        auto scaled_scores = GraphOperations::Scale(scores,1.0f/sqrtf((float)(head_dim)));
+        auto attn_weights =  GraphOperations::SOFTMAX(scaled_scores); 
         auto attn_output = GraphOperations::BMM(attn_weights, V); 
         auto attn_concat = GraphOperations::DeHeadify(attn_output);
         auto output = o.forward(attn_concat);
         output->op_name = " Cross MHA Block Output";
         return output;
 }
-graph MultiHeadAttention::cached_forward(const graph& X_new, KVCache&cache, bool mask)
+graph MultiHeadAttention::cached_forward(const graph& X_new, KVCache& cache, const int* pos, bool mask)
 { 
-        auto K_new = k.forward(X_new);   
-        auto V_new = v.forward(X_new);
+        auto K_new = RTGraphOperations::RoPE(k.forward(X_new), pos);  
+        auto V_new = v.forward(X_new); 
+        AppendKV(cache.K, K_new, cache.max_len);
+        AppendKV(cache.V, V_new, cache.max_len);
 
-        // Handling Cache Update ======== // Can add MemcpyAsync for SpeedUp;
-        
-        K_new->forward();
-        V_new->forward();
-
-        int offset = cache.current_len * cache.hidden;
-        const int tpb = THREADSPERBLOCK;
-        const int bpg = (cache.hidden+tpb-1)/tpb;
-        Write<<<bpg,tpb>>>(K_new->output, cache.K+offset,cache.hidden);
-        Write<<<bpg,tpb>>>(V_new->output, cache.V+offset,cache.hidden);
-        cache.current_len += K_new->dim[2];
-        CheckError("Write");
-
-        K_new->clear();
-        V_new->clear();
-
-        graph K_full = std::make_shared<NodeBackProp>("KV_K",1,1,cache.current_len,cache.hidden,0);
-        graph V_full = std::make_shared<NodeBackProp>("KV_V",1,1,cache.current_len,cache.hidden,0);
-
-        K_full->output = cache.K;
-        V_full->output = cache.V;
-
-        auto Q_new  = q.forward(X_new);
-        auto scores = GraphOperations::BMMABT(GraphOperations::HeadifytoChannel(Q_new, num_heads), GraphOperations::HeadifytoChannel(K_full, num_heads));
-        auto scaled  = GraphOperations::Scale(scores, 1.0f / sqrtf((float)head_dim));
-        auto weights = (mask && scaled->dim[2] > 1) ? GraphOperations::SOFTMASK(scaled,1): GraphOperations::SOFTMAX(scaled,1); 
-        auto attn_out = GraphOperations::BMM(weights, GraphOperations::HeadifytoChannel(V_full, num_heads));
-        auto attn_concat = GraphOperations::DeHeadify(attn_out);
+        auto Q_new  = RTGraphOperations::RoPE(q.forward(X_new), pos);  
+        auto scores =  RTGraphOperations::BMMABT(RTGraphOperations::HeadifytoChannel(Q_new, num_heads), RTGraphOperations::HeadifytoChannel(cache.K, num_heads));
+        auto scaled  = RTGraphOperations::Scale(scores, 1.0f / sqrtf((float)head_dim));
+        auto weights = (mask && scaled->dim[2] > 1) ? RTGraphOperations::SOFTMASK(scaled): RTGraphOperations::SOFTMAX(scaled); 
+        auto attn_out = RTGraphOperations::BMM(weights, RTGraphOperations::HeadifytoChannel(cache.V, num_heads));
+        auto attn_concat = RTGraphOperations::DeHeadify(attn_out);
         auto output = o.forward(attn_concat);
         output->op_name = "MHA Cached Forward";
         return output;
 }
-graph MultiHeadAttention::cached_cross_forward(const graph& X_new, KVCache& cache)
+graph MultiHeadAttention::cached_cross_forward(const graph& X_new, KVCache& cache, const int* pos)
 {
-        auto Q_new = q.forward(X_new);   
-        graph K_full = std::make_shared<NodeBackProp>("KV_K",1,1,cache.current_len,cache.hidden,0);
-        graph V_full = std::make_shared<NodeBackProp>("KV_V",1,1,cache.current_len,cache.hidden,0);
-        K_full->output = cache.K;
-        V_full->output = cache.V;
-        auto scores = GraphOperations::BMMABT(GraphOperations::HeadifytoChannel(Q_new, num_heads), GraphOperations::HeadifytoChannel(K_full, num_heads));
-        auto scaled  = GraphOperations::Scale(scores, 1.0f / sqrtf((float)head_dim));
-        auto weights = (scaled->dim[2] > 1) ? GraphOperations::SOFTMASK(scaled,1): GraphOperations::SOFTMAX(scaled,1); 
-        auto attn_out = GraphOperations::BMM(weights, GraphOperations::HeadifytoChannel(V_full, num_heads));
-        auto attn_concat = GraphOperations::DeHeadify(attn_out);  
+        auto Q_new = RTGraphOperations::RoPE(q.forward(X_new), pos);   
+        auto scores = RTGraphOperations::BMMABT(RTGraphOperations::HeadifytoChannel(Q_new, num_heads), RTGraphOperations::HeadifytoChannel(cache.K, num_heads));
+        auto scaled  = RTGraphOperations::Scale(scores, 1.0f / sqrtf((float)head_dim));
+        auto weights = GraphOperations::SOFTMAX(scaled); 
+        auto attn_out = RTGraphOperations::BMM(weights, RTGraphOperations::HeadifytoChannel(cache.V, num_heads));
+        auto attn_concat = RTGraphOperations::DeHeadify(attn_out);  
         auto output = o.forward(attn_concat); output->op_name = "SHA output";
         return output;
 }
@@ -752,20 +774,31 @@ std::tuple<graph, graph, graph> LLM::build_train(std::shared_ptr<BatchTexts> dat
     auto encoder_embeds = Dataload.forward(data, "E");
     auto decoder_embeds = Dataload.forward(data, "D");
     
-    auto pos_encodded = GraphOperations::MatrixPositionalEncoding(encoder_embeds); 
-    auto Att1 = T1.forward(pos_encodded); 
+    auto Att1 = T1.forward(encoder_embeds); 
     auto A1 = fc1.forward(Att1); 
 
-    auto AN1 = GraphOperations::LayerNorm(GraphOperations::Add(A1,Att1));
-    auto pos_decoded = GraphOperations::MatrixPositionalEncoding(decoder_embeds);
-    auto Att2 = T2.forward(pos_decoded); 
+    auto AN1 = GraphOperations::VectorNorm(GraphOperations::Add(A1,Att1));
+    auto Att2 = T2.forward(decoder_embeds, nullptr, true); 
     auto CrossAtt = T3.cross_forward(Att2, AN1);
 
     auto A2 = fc2.forward(CrossAtt);
-    auto AN2 = GraphOperations::LayerNorm(A2 + CrossAtt);
+    auto AN2 = GraphOperations::VectorNorm(A2 + CrossAtt);
 
     auto logits = proj.forward(AN2);
     return {encoder_embeds, decoder_embeds, logits};
+}
+std::tuple<graph, graph> LLM::build_train_lm(std::shared_ptr<BatchTexts> data)
+{
+    // Decoder-only: no encoder, no cross-attention. Pure causal self-attention over T2,
+    // reusing the same T2/fc2/proj weights and embedding table the seq2seq path uses.
+    auto decoder_embeds = Dataload.forward(data, "D");
+
+    auto Att2 = T2.forward(decoder_embeds, nullptr, true); // causally masked self-attention
+    auto A2 = fc2.forward(Att2);
+    auto AN2 = GraphOperations::VectorNorm(A2 + Att2);
+
+    auto logits = proj.forward(AN2);
+    return {decoder_embeds, logits};
 }
 void LLM::generate(const Text& prompt, const int max_len)
 {
@@ -774,70 +807,110 @@ void LLM::generate(const Text& prompt, const int max_len)
 
         embedder.encodeText(prompt, "E");
         embedder.forward(encoder_embeds, "E");
-
         embedder.encodeText({"<START>"}, "D");
         embedder.forward(decoder_embeds, "D");
 
-        // auto encoder_embeds = embedder.forward(prompt, "E");
-        // auto decoder_embeds = embedder.forward({"<START>"}, "D");
 
         // Encoder ================ //
-        auto pos_encodded = GraphOperations::MatrixPositionalEncoding(encoder_embeds);
-        auto Att1 = T1.forward(pos_encodded);
+        auto Att1 = T1.forward(encoder_embeds);
         auto A1 = fc1.forward(Att1);
-        auto AN1 = GraphOperations::LayerNorm(GraphOperations::Add(A1,Att1));
+        auto AN1 = GraphOperations::VectorNorm(GraphOperations::Add(A1,Att1));
         auto K_enc = T3.k.forward(AN1);
         auto V_enc = T3.v.forward(AN1);
+        go.forward(go.track({K_enc, V_enc}));
         // ======================= //
 
-        go.nodes = topological_sort(AN1);
-        go.forward();
-
-        // Initializing KV_Cache ====//
-        K_enc->forward();
-        V_enc->forward();
-        
+        // Initialize the cache and clear
         KVCache kv_T2(embedder.MAX_CONTEXT_LEN, T2.hidden);
-        KVCache kv_T3(embedder.MAX_CONTEXT_LEN, T3.hidden);
-        kv_T3.current_len = V_enc->dim[2];
-
-        Write<<<(K_enc->total+THREADSPERBLOCK-1)/THREADSPERBLOCK,THREADSPERBLOCK>>>(K_enc->output, kv_T3.K, K_enc->total);
-        Write<<<(V_enc->total+THREADSPERBLOCK-1)/THREADSPERBLOCK,THREADSPERBLOCK>>>(V_enc->output, kv_T3.V, V_enc->total);
+        KVCache kv_T3(prompt.size(), T3.hidden);
+        Write<<<(K_enc->total+THREADSPERBLOCK-1)/THREADSPERBLOCK,THREADSPERBLOCK>>>(K_enc->output, kv_T3.K->output, K_enc->total);
+        Write<<<(V_enc->total+THREADSPERBLOCK-1)/THREADSPERBLOCK,THREADSPERBLOCK>>>(V_enc->output, kv_T3.V->output, V_enc->total);
+        go.clear_graph();
         // ==========================//
 
-        go.clear_graph();
-        K_enc->free();
-        V_enc->free();
-        int start_idx = 0;
-        
+        // ========= Recursive Decoder =========  //
+        auto Att2 = T2.cached_forward(decoder_embeds, kv_T2);
+        auto CrossAtt = T3.cached_cross_forward(Att2, kv_T3); 
+        auto A2 = fc2.forward(CrossAtt);
+        auto AN2 = RTGraphOperations::VectorNorm(RTGraphOperations::Add(A2, CrossAtt));
+        auto logits = RTGraphOperations::Last(proj.forward(AN2)); // should be Last
+        auto probs = RTGraphOperations::SOFTMAX(logits);
+        go.nodes = topological_sort(probs);
+        // Reset dimension sizes for proper Runtime Reshaping
+        decoder_embeds->dim[2] = 1;
+        kv_T2.K->dim[2] = 0; kv_T2.V->dim[2] = 0;
+        kv_T3.K->dim[2] = prompt.size(); kv_T3.V->dim[2] = prompt.size();
+        // =============================================== //
         std::cout << "Generating text: \n" <<  "\n";
         for (const auto& word : prompt) std::cout << word << "\t";
         while (true)
         {
-            auto pos = GraphOperations::MatrixPositionalEncoding(decoder_embeds, start_idx);
-            auto Att2 = T2.cached_forward(pos, kv_T2);
-            auto CrossAtt = T3.cached_cross_forward(Att2, kv_T3); 
-            auto A2 = fc2.forward(CrossAtt);
-            auto AN2 = GraphOperations::LayerNorm(GraphOperations::Add(A2, CrossAtt));
-            auto logits = proj.forward(AN2);
-
-            go.nodes = topological_sort(logits);
             go.forward();
-
-            int next_token = TopKSampleToCPU(logits, 10);
+            int next_token = TopKSampleToCPU(probs, 10);
             const str next_word = embedder.KeySpace[next_token];
-            if (next_word == "<end>" || next_word == "<pad>" || kv_T2.current_len >= embedder.MAX_CONTEXT_LEN) break;
+            if (next_word == "<end>" || next_word == "<pad>" || kv_T2.K->dim[2] >= embedder.MAX_CONTEXT_LEN) break;
             std::cout << next_word << "\t ";
-            if (max_len != 0 && kv_T2.current_len >= max_len) break;
-
+            if (max_len != 0 && kv_T2.K->dim[2] >= max_len) break;
             embedder.rencodeText({next_word}, "D");
             embedder.rforward(decoder_embeds, "D");
-            go.clear_graph();
-            start_idx++;
         }
         std::cout << "\n \n";
         kv_T2.free();
         kv_T3.free();
+        decoder_embeds->clear();
+}
+void LLM::generate_lm(const Text& prompt, const int max_len)
+{
+        if (prompt.size() + 1 >= (size_t)embedder.MAX_CONTEXT_LEN)
+        {
+            std::cout << "Warning: prompt length " << prompt.size() << " leaves no room in a "
+                       << embedder.MAX_CONTEXT_LEN << "-token cache once <START> is included. Aborting.\n";
+            return;
+        }
+
+        graph decoder_embeds = std::make_shared<NodeBackProp>("Decoder Embeddings", 1, 1, 1, embed_dim, 1);
+        embedder.encodeText({"<START>"}, "D");
+        embedder.forward(decoder_embeds, "D");
+
+        KVCache kv_T2(embedder.MAX_CONTEXT_LEN, T2.hidden);
+
+        // ========= Recursive Decoder (no cross-attention) =========  //
+        auto Att2 = T2.cached_forward(decoder_embeds, kv_T2);
+        auto A2 = fc2.forward(Att2);
+        auto AN2 = RTGraphOperations::VectorNorm(RTGraphOperations::Add(A2, Att2));
+        auto logits = RTGraphOperations::Last(proj.forward(AN2));
+        auto probs = RTGraphOperations::SOFTMAX(logits);
+        go.nodes = topological_sort(probs);
+        // Reset dimension sizes for proper Runtime Reshaping
+        decoder_embeds->dim[2] = 1;
+        kv_T2.K->dim[2] = 0; kv_T2.V->dim[2] = 0;
+        // =============================================== //
+        std::cout << "Priming on prompt: \n" <<  "\n";
+        for (const auto& word : prompt) std::cout << word << "\t";
+        std::cout << "\nGenerating text: \n" <<  "\n";
+
+        // Prime the cache with the prompt one real token at a time: each go.forward() appends the
+        // currently-loaded token, then we load the *next known* prompt word (no sampling yet).
+        for (const auto& word : prompt)
+        {
+            go.forward();
+            embedder.rencodeText({word}, "D");
+            embedder.rforward(decoder_embeds, "D");
+        }
+
+        while (true)
+        {
+            go.forward();
+            int next_token = TopKSampleToCPU(probs, 10);
+            const str next_word = embedder.KeySpace[next_token];
+            if (next_word == "<end>" || next_word == "<pad>" || kv_T2.K->dim[2] >= embedder.MAX_CONTEXT_LEN) break;
+            std::cout << next_word << "\t ";
+            if (max_len != 0 && kv_T2.K->dim[2] >= max_len) break;
+            embedder.rencodeText({next_word}, "D");
+            embedder.rforward(decoder_embeds, "D");
+        }
+        std::cout << "\n \n";
+        kv_T2.free();
         decoder_embeds->clear();
 }
 void LLM::train(const int num_batches, const int percent, const bool model_save, const str mod_path, const bool embed_save, const str embed_path)
@@ -866,10 +939,40 @@ void LLM::train(const int num_batches, const int percent, const bool model_save,
         else go.forward();
         go.backward();
         //if(!(batch_idx % percent)) printHeadGPU(enc,1);
-        embedder.EmbeddingUpdate(enc, "E");
+        embedder.EmbeddingUpdate(enc, "E", 1e-4f);
         go.ParameterUpdate(nullptr, false, 1e-4f);
-    }  
-    go.clear_graph();   
+    }
+    go.clear_graph();
+}
+void LLM::train_lm(const int num_batches, const int percent, const bool model_save, const str mod_path, const bool embed_save, const str embed_path)
+{
+    auto batch_data = std::make_shared<BatchTexts>(Dataload.batch_size, embedder.embed_dim);
+    auto [dec, logits] = build_train_lm(batch_data);
+    auto target = Dataload.forward(batch_data, "T");
+    auto probs = GraphOperations::SOFTMAX(logits);
+    auto loss = GraphOperations::CrossEntropy(probs, target, true);
+    go.nodes = topological_sort(loss);
+    float curr_loss = FLT_MAX;
+    for (int batch_idx = 0; batch_idx < num_batches; ++batch_idx)
+    {
+        *batch_data = Dataload.load_lm_data();
+        go.zero_grad();
+        if(!(batch_idx % percent))
+        {
+            go.forward(nullptr, true);
+            isNan(loss);
+            const float new_loss = ReadValueAt(loss, 0);
+            printf("LM Loss: %f | Batch: %i \n", new_loss, batch_idx);
+
+            if(!batch_idx && embed_save) embedder.save(embed_path);
+            if(model_save && curr_loss > new_loss) {save(mod_path); embedder.save(embed_path); curr_loss = new_loss;}
+        }
+        else go.forward();
+        go.backward();
+        embedder.EmbeddingUpdate(dec, "D", 1e-4f);
+        go.ParameterUpdate(nullptr, false, 1e-4f);
+    }
+    go.clear_graph();
 }
 void LLM::save(const str& filename) const
 {

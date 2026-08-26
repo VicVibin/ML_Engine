@@ -25,58 +25,193 @@ __global__ void replace_targets(const float* X, float* traj, const int total, co
     traj[5 * idx + REPLAY::VALUE] = r + gamma * qmax * (1.f - done);
 }
 
-__global__ void splitter(const float* X, float* Y, float* Z, const int mat_total, const int grid_tot)
-{
-    const int idx = threadIdx.x  + blockIdx.x * blockDim.x;
-    if(idx >= mat_total + grid_tot) return;
-    if(idx < mat_total) {Y[idx] = X[idx];}
-    else{Z[idx -  mat_total] = X[idx];} 
-}
+static constexpr int GAME_AREA_W  = 480;   
+static constexpr int GAME_AREA_H  = 720;
+static const int CELL   = std::min(GAME_AREA_W / GRID_W, GAME_AREA_H / GRID_H);
+static const int GAME_W = GRID_W * CELL;  
+static const int GAME_H = GRID_H * CELL;  
+static constexpr int PANEL_W = 320;
+static constexpr int WIN_W   = GAME_AREA_W + PANEL_W; 
+static constexpr int WIN_H   = GAME_AREA_H;
 
-std::pair<graph,graph> SplitGraph(const graph& State)
-{
-    auto X = std::make_shared<NodeBackProp>("State Matrix ", State->dim[0], State->dim[1], GRID_H +2, GRID_W+2, 1);
-    auto Y = std::make_shared<NodeBackProp>(" State Obs Vector", State->dim[0], State->dim[1], 1, OBS_DIM, 1);
-    constexpr int tpb = THREADSPERBLOCK;
-    constexpr int bpg = (MAT_TOT+OBS_DIM+tpb- 1) /tpb;
-    X->forward = [=]()
-    {
-        splitter<<<bpg,tpb>>>(State->output, X->output, Y->output, MAT_TOT, OBS_DIM);
-        CheckError("Splitter");
-    };
-    Y->forward = [=]()
-    {
-        splitter<<<bpg,tpb>>>(State->output, X->output, Y->output, MAT_TOT, OBS_DIM);
-        CheckError("Splitter");
-    };
-    X->zero_grad = [=](){Zerograd(X);};
-    X->free = [=](){X->clear();};
-    Y->zero_grad = [=](){Zerograd(Y);};
-    Y->free = [=](){Y->clear();};
-    return {X, Y};
-};
-
-static constexpr int CELL           = 24;
-static constexpr int GAME_W         = GRID_W * CELL;
-static constexpr int GAME_H         = GRID_H * CELL;
-static constexpr int PANEL_W        = 320;
-static constexpr int WIN_W          = GAME_W + PANEL_W;
-static constexpr int WIN_H          = GAME_H;
 static constexpr int MAX_SCORE_HIST = 200;
-static constexpr int ROLLOUT        = 2048;
+static constexpr int ROLLOUT        = 16384;
 
-// ======  PPO ===== // 
-static constexpr int PPO_EPOCHS = 32;
-static constexpr int HIDDEN_DIM = 256;
+// ======  PPO ===== //
+static constexpr int PPO_EPOCHS = 2;
+static constexpr int HIDDEN_DIM = 512;
+static constexpr int CONV_HIDDEN_DIM = 128; 
 static constexpr int MINI_BATCH = 128;
+static constexpr float LR = 1e-5f;
+static constexpr bool AGENT_LOAD = true;
 
 // ======== DQN ==== //
-static constexpr int DQN_EPOCHS = 4;
+static constexpr int DQN_EPOCHS = 1;
 static constexpr int WARMUP = 10 * ROLLOUT - 1;
 static constexpr int DISC_STEPS = 40000;
 static constexpr float GAMMA = 0.99f;
 static constexpr int EQUALIZER = 5;
 static constexpr float INIT_EPSILON = 1.0f;
+
+__global__ void write_state(const float* __restrict__ input, float* __restrict__ grid, float* __restrict__ obs, const int batch, const int total)
+{
+    const int idx = threadIdx.x + blockDim.x * blockIdx.x;
+    if(idx >= batch * (MAT_TOT + OBS_DIM)) return;
+    const int b_idx = idx / (MAT_TOT + OBS_DIM);
+    const int r_idx = idx % (MAT_TOT + OBS_DIM);
+    if(r_idx < MAT_TOT) grid[b_idx * MAT_TOT + r_idx] = input[idx];
+    else                obs[b_idx * OBS_DIM + (r_idx - MAT_TOT)] = input[idx];
+}
+
+int FigureOutDimensions(int in_channels, int input_h, int input_w,  const std::vector<Convolute2D*>& convs, bool verbose = true)
+{
+    int ch = in_channels, h = input_h, w = input_w;
+    if (verbose)
+        std::cout << "input   : " << ch << " x " << h << " x " << w << "  (flat=" << ch*h*w << ")\n";
+
+    for (size_t i = 0; i < convs.size(); ++i)
+    {
+        Convolute2D* b = convs[i];
+
+        if (b->inp != ch)
+        {
+            std::cerr << "bucket " << i << " channel mismatch: expected inp="
+                      << ch << " but conv was built with inp=" << b->inp << "\n";
+            std::exit(1);
+        }
+
+        const int outH = (2 * b->pad + h - b->c) / b->stride + 1;
+        const int outW = (2 * b->pad + w - b->d) / b->stride + 1;
+
+        if (outH <= 0 || outW <= 0)
+        {
+            std::cerr << "bucket " << i << " (" << b->name << ") collapses spatial dims to "
+                      << outH << "x" << outW
+                      << " -- reduce kernel/stride or add padding\n";
+            std::exit(1);
+        }
+
+        ch = b->out; h = outH; w = outW;
+
+        if (verbose)
+            std::cout << "bucket " << i << " [" << b->name
+                      << " out=" << b->out << " k=" << b->c << "x" << b->d
+                      << " s=" << b->stride << " p=" << b->pad << "]: "
+                      << ch << " x " << h << " x " << w
+                      << "  (flat=" << ch*h*w << ")\n";
+    }
+
+    const int flat = ch * h * w;
+    if (verbose) std::cout << "flattened size: " << flat << "\n";
+    return flat;
+}
+
+std::pair<graph, graph> load_state(const graph& state)
+{
+    const int batch = state->dim[0];
+    const int tpb   = THREADSPERBLOCK;
+    const int total = batch * (MAT_TOT + OBS_DIM);
+    const int bpg   = (total + tpb - 1) / tpb;
+
+    auto grid = GraphOperations::Make("Grid", {batch, 1, GRID_H + 2, GRID_W + 2});
+    auto obs  = GraphOperations::Make("Obs",  {batch, 1, 1, OBS_DIM});
+
+    grid->inputs = {state};
+    obs->inputs  = {state};
+
+    auto do_forward = [=]()
+    {
+        write_state<<<bpg, tpb>>>(state->output, grid->output, obs->output, batch, total);
+    };
+
+    grid->forward = do_forward;
+    obs->forward  = do_forward;
+
+    grid->free = [=](){ grid->clear(); };
+    obs->free  = [=](){ obs->clear();  };
+    grid->zero_grad = [=](){ Zerograd(grid); };
+    obs->zero_grad  = [=](){ Zerograd(obs);  };
+    return {grid, obs};
+}
+
+class Conv_Critic
+{
+private:
+    Convolute2D *c1, *c2, *c3, *c4, *c5, *c6;
+    Linear *A1, *A2;
+    Linear *Q, *V;
+    int action_dim, hidden;
+    int flat_size;
+public:
+    float s, v_loss, entropy;
+    float pi_loss;
+
+    Conv_Critic(const graph& s, const int action_dim_, const int hidden_dim) :
+    action_dim(action_dim_), hidden(hidden_dim)
+    {
+        c1 = new Convolute2D(1,  16, 3, 3, 1, 1, "Conv1"); // 12x12 -> 12x12, local features
+        c2 = new Convolute2D(16, 32, 3, 3, 1, 1, "Conv2"); // 12x12 -> 12x12, richer local features
+        c3 = new Convolute2D(32, 32, 3, 3, 2, 1, "Conv3"); // 12x12 ->  6x6,  1st downsample
+        c4 = new Convolute2D(32, 32, 3, 3, 1, 1, "Conv4"); //  6x6  ->  6x6,  refine at half-res
+        c5 = new Convolute2D(32, 32, 3, 3, 2, 1, "Conv5"); //  6x6  ->  3x3,  2nd downsample
+        c6 = new Convolute2D(32, 32, 3, 3, 1, 1, "Conv6"); //  3x3  ->  3x3,  now whole-board context
+        flat_size = FigureOutDimensions(1, GRID_H + 2, GRID_W + 2, {c1, c2, c3, c4, c5, c6});
+        A1 = new Linear(flat_size + OBS_DIM, hidden_dim, "A1");
+        A2 = new Linear(hidden_dim, hidden_dim, "A2");
+        Q  = new Linear(hidden_dim, action_dim, "Q(a|s)");
+        V  = new Linear(hidden_dim, 1, "V(s)");
+    }
+
+    void save(const str& filename) const
+    {
+        std::ofstream f(filename, std::ios::binary);
+        if (!f)
+        {
+            std::cerr << "Error opening file for saving: " << filename << std::endl;
+            std::exit(1);
+        }
+        c1->save(f); c2->save(f); c3->save(f); c4->save(f); c5->save(f); c6->save(f);
+        A1->save(f); A2->save(f); Q->save(f); V->save(f); f.close();
+        std::cout << "Model saved successfully to " << filename << "\n";
+    }
+
+    void load(const str& filename)
+    {
+        std::ifstream f(filename, std::ios::binary);
+        if (!f)
+        {
+            std::cerr << "Error opening file for loading: " << filename << std::endl;
+            std::exit(1);
+        }
+        c1->load(f); c2->load(f); c3->load(f); c4->load(f); c5->load(f); c6->load(f);
+        A1->load(f); A2->load(f); Q->load(f); V->load(f); f.close();
+        std::cout << "Model loaded successfully from " << filename << "\n";
+    }
+
+    std::pair<graph,graph> build_train(const graph& S_t)
+    {
+        auto [grid, obs] = load_state(S_t);
+        auto c1_out = GraphOperations::SILU(GraphOperations::LayerNorm(c1->forward(grid)));
+        auto c2_out = GraphOperations::SILU(GraphOperations::LayerNorm(c2->forward(c1_out)));
+        auto c3_out = GraphOperations::SILU(GraphOperations::LayerNorm(c3->forward(c2_out)));
+        auto c4_out = GraphOperations::SILU(GraphOperations::LayerNorm(c4->forward(c3_out)));
+        auto c5_out = GraphOperations::SILU(GraphOperations::LayerNorm(c5->forward(c4_out)));
+        auto c6_out = GraphOperations::SILU(GraphOperations::LayerNorm(c6->forward(c5_out)));
+        c6_out->reshape({S_t->dim[0], 1, 1, flat_size});
+        c6_out->op_name = "Flattened Conv Features";
+        // Whole-board conv features concatenated with the hand-crafted globals (which
+        // already include floodFillFreeSpace -- the most directly relevant signal for
+        // avoiding self-trapping) so the network has both learned spatial structure
+        // and an explicit free-space measurement to work from.
+        auto combined = GraphOperations::VecConcat({c6_out, obs});
+        combined->op_name = "Grid+Obs Features";
+        auto f1 = GraphOperations::SILU(GraphOperations::LayerNorm(A1->forward(combined)));
+        auto f2 = GraphOperations::SILU(GraphOperations::LayerNorm(A2->forward(f1)));
+        auto probs = GraphOperations::SOFTMAX(Q->forward(f2)); probs->op_name = "π(a|s)";
+        auto value = V->forward(f2); value->op_name = "V(s)";
+        return {probs, value};
+    }
+};
 
 class Actor_Critic
 {
@@ -85,16 +220,15 @@ private:
     Linear *Q, *V;
     int action_dim, hidden;
 public:
-    GraphOperations &go;
     float s, v_loss, entropy;
     float pi_loss;
-    Actor_Critic(GraphOperations& go, const graph& in_state, const int action_dim, const int hidden_dim) : go(go),
+    Actor_Critic( const graph& in_state, const int action_dim, const int hidden_dim) : 
     action_dim(action_dim), hidden(hidden_dim)
     {
-        A1 = new Linear(go, in_state->dim[3],hidden);
-        A2 = new Linear(go, hidden, hidden);
-        Q  = new Linear(go, hidden, action_dim, "Q(a|s)");  
-        V  = new Linear(go, hidden, 1, "V(s)");  
+        A1 = new Linear(in_state->dim[3],hidden);
+        A2 = new Linear(hidden, hidden);
+        Q  = new Linear(hidden, action_dim, "Q(a|s)");  
+        V  = new Linear(hidden, 1, "V(s)");  
     }
     
     void save(const str& filename) const
@@ -122,93 +256,13 @@ public:
 
     std::pair<graph,graph> build_train(const graph& S_t)
     {
-        auto f1 = go.SILU(A1->forward(S_t));
-        auto f2 = go.SILU(A2->forward(f1));
-        auto probs = go.SOFTMAX(Q->forward(f2)); probs->op_name = "π(a|s)";
+        auto f1 = GraphOperations::SILU(A1->forward(S_t));
+        auto f2 = GraphOperations::SILU(A2->forward(f1));
+        auto probs = GraphOperations::SOFTMAX(Q->forward(f2)); probs->op_name = "π(a|s)";
         return {probs, V->forward(f2)};
     }
 
 };
-
-
-/*
-class Actor_Critic
-{
-private:
-    Convolute2D *conv1, *conv2, *conv3;
-    Linear *A1, *A2, *A3, *Q, *V;
-    int action_dim, hidden;
-public:
-    GraphOperations &go;
-    float s, v_loss, entropy;
-    float pi_loss;
-
-    Actor_Critic(GraphOperations& go, const graph& in_state, const int action_dim, const int hidden_dim) 
-        : go(go), action_dim(action_dim), hidden(hidden_dim)
-    {
-        std::cout << "Initializing architecture \n";
-        conv1 = new Convolute2D(go, 1, 3);
-        conv2 = new Convolute2D(go, 3, 3);
-        conv3 = new Convolute2D(go, 3, 1);
-        std::cout << "Initializing Linears \n";
-        A1 = new Linear(go, OBS_DIM, hidden);
-        A2 = new Linear(go, hidden, GRID_W+2);
-        A3 = new Linear(go, MAT_TOT, hidden);
-        std::cout << "Projs \n";
-        Q  = new Linear(go, hidden, action_dim, "Q(a|s)");
-        V  = new Linear(go, hidden, 1, "V(s)");
-    }
-
-    void save(const str& filename) const
-    {
-        std::ofstream f(filename, std::ios::binary);
-        if (!f) 
-        {
-            std::cerr << "Error opening file for saving: " << filename << std::endl;
-            std::exit(1);
-        }
-        conv1->save(f); conv2->save(f); conv3->save(f);
-        A1->save(f); A2->save(f); A3->save(f); Q->save(f); V->save(f);
-        f.close();
-        std::cout << "Model saved successfully to " << filename << "\n";
-    }
-
-    void load(const str& filename)
-    {
-        std::ifstream f(filename, std::ios::binary);
-        if (!f) {
-            std::cerr << "Error opening file for loading: " << filename << std::endl;
-            std::exit(1);
-        }
-        conv1->load(f); conv2->load(f); conv3->load(f);
-        A1->load(f); A2->load(f); A3->load(f); Q->load(f); V->load(f);
-        f.close();
-        std::cout << "Model loaded successfully from " << filename << "\n";
-    }
-
-    std::pair<graph,graph> build_train(const graph& S_t)
-    {
-        auto [matrix, vector] = SplitGraph(S_t);
-        // Matrix
-        auto c1 = go.SILU(conv1->forward(matrix));
-        auto c2 = go.SILU(conv2->forward(c1));
-        auto c3 = go.SILU(conv3->forward(c2));
-
-        // Vector
-        auto f1 = go.SILU(A1->forward(vector));
-        auto f2 = go.SILU(A2->forward(f1));
-
-        auto comb = go.Broadcast_Add(c3, f2);
-        comb->reshape({comb->dim[0], 1, 1, (int)comb->total / comb->dim[0]});
-        comb = A3->forward(comb);
-
-        auto probs = go.SOFTMAX(Q->forward(comb)); probs->op_name = "π(a|s)";
-        return {probs, V->forward(comb)};
-    }
-};
-
-*/
-
 
 class DQN
 {
@@ -216,15 +270,14 @@ private:
     Linear *A1, *A2, *Q;
     int action_dim, hidden;
 public:
-    GraphOperations &go;
     float s, v_loss, entropy;
     float pi_loss;
-    DQN(GraphOperations& go, const graph& in_state, const int action_dim, const int hidden_dim) : go(go),
+    DQN(const graph& in_state, const int action_dim, const int hidden_dim) : 
     action_dim(action_dim), hidden(hidden_dim)
     {
-        A1 = new Linear(go, in_state->dim[3],hidden);
-        A2 = new Linear(go, hidden, hidden);
-        Q  = new Linear(go, hidden, action_dim, "Q_π(a|s)"); 
+        A1 = new Linear(in_state->dim[3],hidden);
+        A2 = new Linear(hidden, hidden);
+        Q  = new Linear(hidden, action_dim, "Q_π(a|s)"); 
     }
     
     void save(const str& filename) const
@@ -252,8 +305,8 @@ public:
 
     graph build_train(const graph& S_t)
     {
-        auto f1 = go.SILU(A1->forward(S_t));
-        auto f2 = go.SILU(A2->forward(f1));
+        auto f1 = GraphOperations::SILU(A1->forward(S_t));
+        auto f2 = GraphOperations::SILU(A2->forward(f1));
         auto value = Q->forward(f2);
         return value;
     }
@@ -475,11 +528,9 @@ AppMode runMenu(SDL_Renderer* ren, TTF_Font* fntLg, TTF_Font* fntMd, TTF_Font* f
     return chosen;
 }
 
-void drawGameArea(SDL_Renderer* ren, TTF_Font* fnt, const SnakeEnv& env,
-                  int /*episode*/, int /*step*/, float /*lastReward*/,
-                  bool paused, bool dead)
+void drawGameArea(SDL_Renderer* ren, TTF_Font* fnt, const SnakeEnv& env, int /*episode*/, int /*step*/, float /*lastReward*/, bool paused, bool dead)
 {
-    setColor(ren, C_BG); fillRect(ren, 0, 0, GAME_W, GAME_H);
+    setColor(ren, C_BG); fillRect(ren, 0, 0, GAME_AREA_W, GAME_AREA_H); 
     setColor(ren, C_GRID);
     for (int x = 0; x <= GRID_W; ++x) SDL_RenderDrawLine(ren, x*CELL, 0,     x*CELL, GAME_H);
     for (int y = 0; y <= GRID_H; ++y) SDL_RenderDrawLine(ren, 0,      y*CELL, GAME_W, y*CELL);
@@ -502,10 +553,10 @@ void drawGameArea(SDL_Renderer* ren, TTF_Font* fnt, const SnakeEnv& env,
     if (dead)   blitTextCentered(ren, fnt, "GAME OVER  (R to restart)",    {230,80,80,255},        GAME_W/2, GAME_H/2-10);
 }
 
-void drawPanel(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm, const std::string& modeLabel, int episode, long long totalSteps,
+void drawPanel(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm, const std::string& modeLabel, int episode, long long totalSteps, 
                float piLoss, float vLoss, float entropy, float avgScore, const std::deque<float>& scoreHist, float stepsPerSec, int curScore)
 {
-    int px = GAME_W;
+    int px = GAME_AREA_W;
     setColor(ren, C_PANEL);  fillRect(ren, px, 0, PANEL_W, WIN_H);
     setColor(ren, C_ACCENT); fillRect(ren, px, 0, 2, WIN_H);
 
@@ -568,12 +619,19 @@ void drawPanel(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm, const std::str
 bool runPlay(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm) {
     SnakeEnv env; std::deque<float> scoreHist;
     env.reset();
-    Action pendingAction = Action::RIGHT;
+    Point desiredDir{1, 0}; 
     bool paused=false, dead=false, quit=false, toMenu=false;
     int ep=0; long long totalSteps=0; int epStep=0;
     auto t0=std::chrono::steady_clock::now(), tFPS=t0, tLastStep=t0;
     int frmCnt=0; float sps=0;
     const int STEP_MS = 130;
+
+    auto resolveAction = [](Point cur, Point desired) -> Action {
+        if (desired.x == cur.x && desired.y == cur.y) return Action::STRAIGHT;
+        if (desired.x == -cur.x && desired.y == -cur.y) return Action::STRAIGHT; 
+        int cross = cur.x * desired.y - cur.y * desired.x;
+        return (cross > 0) ? Action::RIGHT : Action::LEFT; 
+    };
 
     while (!quit && !toMenu) {
         auto now = std::chrono::steady_clock::now();
@@ -585,25 +643,26 @@ bool runPlay(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm) {
                 case SDLK_m:      toMenu=true;                     break;
                 case SDLK_p:      paused=!paused;                  break;
                 case SDLK_r:
-                    if (dead) { env.reset(); pendingAction=Action::RIGHT; dead=paused=false; epStep=0; }
+                    if (dead) { env.reset(); desiredDir={1,0}; dead=paused=false; epStep=0; }
                     break;
-                case SDLK_UP:    case SDLK_w: pendingAction=Action::UP;    break;
-                case SDLK_DOWN:  case SDLK_s: pendingAction=Action::DOWN;  break;
-                case SDLK_LEFT:  case SDLK_a: pendingAction=Action::LEFT;  break;
-                case SDLK_RIGHT: case SDLK_d: pendingAction=Action::RIGHT; break;
+                case SDLK_UP:    case SDLK_w: desiredDir={0,-1}; break;
+                case SDLK_DOWN:  case SDLK_s: desiredDir={0, 1}; break;
+                case SDLK_LEFT:  case SDLK_a: desiredDir={-1,0}; break;
+                case SDLK_RIGHT: case SDLK_d: desiredDir={1, 0}; break;
             }
         }
         auto msStep = std::chrono::duration_cast<std::chrono::milliseconds>(now-tLastStep).count();
         if (!paused && !dead && msStep >= STEP_MS) {
             tLastStep=now;
-            auto res=env.Obstep(pendingAction);
+            Action a = resolveAction(env.heading(), desiredDir);
+            auto res=env.Obstep(a);
             ++totalSteps; ++epStep; ++frmCnt;
             if (res.done) { scoreHist.push_back((float)res.score); if ((int)scoreHist.size()>MAX_SCORE_HIST) scoreHist.pop_front(); ++ep; dead=true; }
         }
         { double el=std::chrono::duration<double>(now-tFPS).count(); if(el>=1.0){sps=frmCnt/(float)el;frmCnt=0;tFPS=now;} }
 
         setColor(ren,{0,0,0,255}); SDL_RenderClear(ren);
-        drawGameArea(ren,fnt,env,ep,epStep,0.f,paused,dead);
+        drawGameArea(ren,fnt,env,0,0,0,paused,dead);
         blitText(ren,fntSm,"WASD/Arrows=move  P=pause  R=restart  M=menu",C_DISABLED,4,GAME_H-16);
 
         float avg=0.f; { int n=std::min((int)scoreHist.size(),20); for(int i=(int)scoreHist.size()-n;i<(int)scoreHist.size();++i) avg+=scoreHist[i]; avg/=std::max(n,1); }
@@ -620,8 +679,10 @@ bool runWatchAgent_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
     std::deque<float> scoreHist;
     env.reset();
     auto obs  = env.getObs();
-    auto STATE = std::make_shared<NodeBackProp>("State", 1, 1, 1, obs.total, 1);
-    DQN agent(go, STATE, ACT_DIM, HIDDEN_DIM);
+    auto STATE = go.Make("State", {1, 1, 1, obs.total});
+    STATE->free = [=](){};
+
+    DQN agent(STATE, ACT_DIM, HIDDEN_DIM);
 
     try {
         std::cout << "Attempting to load DQN model\nPath: ";
@@ -631,10 +692,7 @@ bool runWatchAgent_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         std::cerr << "runWatchAgent_DQN: " << e.what() << " – running with random weights\n";
     }
 
-    int* argmaxindex;
-    SafeCudaMalloc("Argmax", argmaxindex, 1);
     auto logits = agent.build_train(STATE);
-
     int ep = 0; long long totalSteps = 0;
     bool quit = false, toMenu = false;
 
@@ -661,7 +719,7 @@ bool runWatchAgent_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         {
             tLastStep = now;
             go.forward(logits);
-            auto res = env.Obstep(static_cast<Action>(ArgMaxToCPU(logits, argmaxindex)));
+            auto res = env.Obstep(static_cast<Action>(ArgMaxToCPU(logits)));
             obs = res.obs;
             ++totalSteps; ++frmCnt;
 
@@ -687,7 +745,7 @@ bool runWatchAgent_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         SDL_Delay(4);
     }
 
-    go.clear_graph(); cudaFree(argmaxindex);
+    go.clear_graph();
     return toMenu;
 }
 
@@ -697,12 +755,14 @@ bool runWatchAgent_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
     std::deque<float> scoreHist;
     env.reset();
     auto obs  = env.getObs();
-    auto STATE = std::make_shared<NodeBackProp>("State", 1, 1, 1, obs.total, 1);
+    auto STATE = GraphOperations::Make("State", {1, 1, 1, obs.total});
+    STATE->free = [=](){};
     GraphOperations go;
     RL_Replay       replay(ROLLOUT, obs.total);
-    Actor_Critic    agent(go, STATE, ACT_DIM, HIDDEN_DIM);
-
-    try 
+    Actor_Critic agent(STATE, ACT_DIM, HIDDEN_DIM);
+    agent.load("../best_models/main.bin");
+    /*
+        try 
     {
         std::cout << "Attempting to load PPO model\nPath: ";
         str path; std::getline(std::cin, path);
@@ -713,11 +773,11 @@ bool runWatchAgent_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         std::cerr << "runWatchAgent_PPO: " << e.what() << " – running with random weights\n";
     }
 
+    
+    */
+
     auto [A_prob_state, V_state] = agent.build_train(STATE);
     go.nodes = topological_sort(go.track({A_prob_state, V_state}));
-
-    int* argmaxindex;
-    SafeCudaMalloc("Argmax", argmaxindex, 1);
     cudaMemcpy(STATE->output, obs.grid.data(), obs.total*sizeof(float), cudaMemcpyHostToDevice);
 
 
@@ -747,13 +807,12 @@ bool runWatchAgent_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         {
             tLastStep = now;
             go.forward();
-            const float up = ReadValueAt(A_prob_state,0);
-            const float right = ReadValueAt(A_prob_state,1);
-            const float down = ReadValueAt(A_prob_state,2);
-            const float left = ReadValueAt(A_prob_state,3);
-            printf("Policy(a|s) == Up: %f | Right: %f | Down: %f | Left %f \n", up,right,down,left);
+            const float straight = ReadValueAt(A_prob_state,0);
+            const float left = ReadValueAt(A_prob_state,1);
+            const float right = ReadValueAt(A_prob_state,2);
+            printf("Policy(a|s) == Straight: %f | Left: %f | Right: %f \n", straight, left, right);
 
-            auto res = env.Obstep(static_cast<Action>(ArgMaxToCPU(A_prob_state, argmaxindex)));
+            auto res = env.Obstep(static_cast<Action>(ArgMaxToCPU(A_prob_state)));
             obs = res.obs;
             ++totalSteps; ++frmCnt;
 
@@ -780,10 +839,9 @@ bool runWatchAgent_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         SDL_Delay(4);
     }
 
-    STATE->clear(); cudaFree(argmaxindex);
+    STATE->clear();
     return toMenu;
 }
-
 
 bool runWatchTrain_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
 {
@@ -806,16 +864,14 @@ bool runWatchTrain_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
     auto train_state    = std::make_shared<NodeBackProp>("Train state",MINI_BATCH,1,1,obs.total,1);
     auto fill_next_train= std::make_shared<NodeBackProp>("FULL next state",ROLLOUT,1,1,obs.total,1);
 
-    DQN Q(go, state, ACT_DIM, HIDDEN_DIM), Qmax(go, next_state, ACT_DIM, HIDDEN_DIM);
-    DQNTrainer<DQN> trainer(go, Q, Qmax, replay, train_state->dim[0], DQN_EPOCHS);
+    DQN Q(state, ACT_DIM, HIDDEN_DIM), Qmax(next_state, ACT_DIM, HIDDEN_DIM);
+    DQNTrainer<DQN> trainer(Q, replay, train_state->dim[0], DQN_EPOCHS);
 
     auto logits      = Q.build_train(state);
     auto next_logits = Qmax.build_train(next_state);
     float epsilon    = (INIT_EPSILON < 1.0f) ? INIT_EPSILON : 1.0f;
 
-    int   *argmaxindex;
     float *action_idx, *target;
-    SafeCudaMalloc("Argmax Ptr", argmaxindex, 1);
     SafeCudaMalloc("Action_idx", action_idx, ROLLOUT);
     SafeCudaMalloc("Target",     target,     ROLLOUT);
 
@@ -852,7 +908,7 @@ bool runWatchTrain_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
 
         int act;
         if (real_dist(gen) < epsilon || totalSteps < WARMUP) act = action_dist(gen);
-        else { go.forward(logits); act = ArgMaxToCPU(logits, argmaxindex); }
+        else { go.forward(logits); act = ArgMaxToCPU(logits); }
 
         auto res = env.Obstep(static_cast<Action>(act));
         seq.action = act; seq.reward = res.reward; seq.log_prob = 0.0f; seq.done = res.done;
@@ -863,7 +919,7 @@ bool runWatchTrain_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
         // ====================================== //
 
         go.forward(next_logits);
-        seq.value = res.reward + (float)(1 - (int)res.done)*GAMMA*ReadValueAt(next_logits, ArgMaxToCPU(next_logits, argmaxindex));
+        seq.value = res.reward + (float)(1 - (int)res.done)*GAMMA*ReadValueAt(next_logits, ArgMaxToCPU(next_logits));
 
         // Important values for Computation in DQN Assign copy //
         cudaMemcpy(replay.traj + 5*bufSteps, &seq, sizeof(Transition), cudaMemcpyHostToDevice);
@@ -917,7 +973,7 @@ bool runWatchTrain_DQN(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
     fill_next_train->clear();
     state->clear(); next_state->clear(); train_state->clear();
     go.clear_graph(logits); go.clean_clear_graph(next_logits);
-    cudaFree(argmaxindex); cudaFree(target); cudaFree(action_idx);
+    cudaFree(target); cudaFree(action_idx);
     return toMenu;
 }
 
@@ -940,16 +996,14 @@ bool runBlankTrain_DQN(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
     auto train_state     = std::make_shared<NodeBackProp>("Train state",MINI_BATCH,1,1,obs.total,1);
     auto fill_next_train = std::make_shared<NodeBackProp>("FULL next state",ROLLOUT,1,1,obs.total,1);
 
-    DQN Q(go, state, ACT_DIM, HIDDEN_DIM), Qmax(go, next_state, ACT_DIM, HIDDEN_DIM);
-    DQNTrainer<DQN> trainer(go, Q, Qmax, replay, train_state->dim[0], DQN_EPOCHS);
+    DQN Q(state, ACT_DIM, HIDDEN_DIM), Qmax(next_state, ACT_DIM, HIDDEN_DIM);
+    DQNTrainer<DQN> trainer(Q, replay, train_state->dim[0], DQN_EPOCHS);
 
     auto logits      = Q.build_train(state);
     auto next_logits = Qmax.build_train(next_state);
     float epsilon    = (INIT_EPSILON < 1.0f) ? INIT_EPSILON : 1.0f;
 
-    int   *argmaxindex;
     float *action_idx, *target;
-    SafeCudaMalloc("Argmax Ptr", argmaxindex, 1);
     SafeCudaMalloc("Action_idx", action_idx, ROLLOUT);
     SafeCudaMalloc("Target",     target,     ROLLOUT);
 
@@ -1041,7 +1095,7 @@ bool runBlankTrain_DQN(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
 
         int act;
         if (real_dist(gen) < epsilon || totalSteps < WARMUP) act = action_dist(gen);
-        else { go.forward(logits); act = ArgMaxToCPU(logits, argmaxindex); }
+        else { go.forward(logits); act = ArgMaxToCPU(logits); }
 
         auto res = env.Obstep(static_cast<Action>(act));
         seq.action = act; seq.reward = res.reward; seq.log_prob = 0.0f; seq.done = res.done;
@@ -1052,7 +1106,7 @@ bool runBlankTrain_DQN(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
         // ====================================== //
 
         go.forward(next_logits);
-        seq.value = res.reward + (float)(1 - (int)res.done)* GAMMA*ReadValueAt(next_logits, ArgMaxToCPU(next_logits, argmaxindex));
+        seq.value = res.reward + (float)(1 - (int)res.done)* GAMMA*ReadValueAt(next_logits, ArgMaxToCPU(next_logits));
 
         // Important values for Computation in DQN Assign copy //
         cudaMemcpy(replay.traj + 5*bufSteps, &seq, sizeof(Transition), cudaMemcpyHostToDevice);
@@ -1097,33 +1151,30 @@ bool runBlankTrain_DQN(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
     fill_next_train->clear();
     state->clear(); next_state->clear(); train_state->clear();
     go.clear_graph(logits); go.clean_clear_graph(next_logits);
-    cudaFree(argmaxindex); cudaFree(target); cudaFree(action_idx);
+    cudaFree(target); cudaFree(action_idx);
     return toMenu;
 }
 
-
 bool runWatchTrain_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
 {
+    GraphOperations go;
     SnakeEnv env;
+    std::deque<float> scoreHist;
     env.reset();
     auto obs = env.getObs();
-    auto STATE = std::make_shared<NodeBackProp>("STATE",1,1,1,obs.total,1);
-    STATE->forward = [=](){}; 
-    GraphOperations go;
 
-    RL_Replay      replay(ROLLOUT, obs.total);
-    Actor_Critic   agent(go, STATE, ACT_DIM, HIDDEN_DIM);
-    agent.load("../snake_ppo.bin");
-    PPOTrainer<Actor_Critic> PPO(go, agent, replay, PPO_EPOCHS, MINI_BATCH);
+    auto STATE = go.Make("State", {1, 1, 1, obs.total});
+    STATE->free = [=](){};
+    RL_Replay       replay(ROLLOUT, obs.total);
+    Actor_Critic   agent(STATE, ACT_DIM, HIDDEN_DIM);
+    if(AGENT_LOAD) agent.load("../best_models/main.bin");
+    PPOTrainer<Actor_Critic> PPO(agent, replay, PPO_EPOCHS, MINI_BATCH, LR);
     Transition seq;
-    auto train_state = std::make_shared<NodeBackProp>("PPO State", PPO.batch, STATE->dim[1],STATE->dim[2],STATE->dim[3],1);
-    std::deque<float> scoreHist;
 
+    auto train_state = std::make_shared<NodeBackProp>("PPO State", PPO.batch, STATE->dim[1], STATE->dim[2], STATE->dim[3], 1);
     auto [A_prob_state, V_state] = agent.build_train(STATE);
-    int* argmaxindex;
-    SafeCudaMalloc("Argmax", argmaxindex, 1);
-    cudaMemcpy(STATE->output, obs.grid.data(), obs.total*sizeof(float), cudaMemcpyHostToDevice);
     go.nodes = topological_sort(go.track({A_prob_state, V_state}));
+    cudaMemcpy(STATE->output, obs.grid.data(), obs.total*sizeof(float), cudaMemcpyHostToDevice);
 
     int       ep         = 0;
     long long totalSteps = 0;
@@ -1143,15 +1194,14 @@ bool runWatchTrain_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
             if (ev.type==SDL_KEYDOWN) switch(ev.key.keysym.sym) {
                 case SDLK_ESCAPE: case SDLK_q: quit=true;             break;
                 case SDLK_m:      toMenu=true;                         break;
-                case SDLK_s:      agent.save("snake_ppo.bin");         break;
+                case SDLK_s:      agent.save("../main.bin");         break;
             }
         }
         if (quit||toMenu) break;
 
         go.forward();
-        CheckError("Forward");
 
-        seq.action   = TopKSampleToCPU(A_prob_state, argmaxindex, ACT_DIM);
+        seq.action   = TopKSampleToCPU(A_prob_state, ACT_DIM);
         auto res      = env.Obstep(static_cast<Action>((int)seq.action));
         seq.reward    = res.reward;
         seq.log_prob  = logf(ReadValueAt(A_prob_state, (int)seq.action) + 1e-27f);
@@ -1172,17 +1222,19 @@ bool runWatchTrain_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
             ++ep;
             env.reset();
             obs = env.getObs();
-            cudaMemcpy(STATE->output, obs.grid.data(), obs.total*sizeof(float), cudaMemcpyHostToDevice);
         }
+
+        cudaMemcpy(STATE->output, obs.grid.data(), obs.total*sizeof(float), cudaMemcpyHostToDevice);
 
         if (++bufSteps == ROLLOUT)
         {
-            isNan(V_state);
-            agent.save("../snake_ppo.bin");
+            go.forward();
+            isNan(V_state); //
+            agent.save("../main.bin"); //
             float bootstrap_value = 0.f;
             cudaMemcpy(&bootstrap_value, V_state->output, sizeof(float), cudaMemcpyDeviceToHost);
             bootstrap_value *= (1 - res.done);
-            go.clear_graph();
+            go.clear_graph(); //
             PPO.update(train_state, 0.99f, 0.95f, bootstrap_value);
             bufSteps = 0;
 
@@ -1209,7 +1261,7 @@ bool runWatchTrain_PPO(SDL_Renderer* ren, TTF_Font* fnt, TTF_Font* fntSm)
     }
 
     go.clear_graph(); train_state->clear();
-    STATE->clear(); cudaFree(argmaxindex);
+    STATE->clear();
     return toMenu;
 }
 
@@ -1221,19 +1273,18 @@ bool runBlankTrain_PPO(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
     env.reset();
     auto obs = env.getObs();
 
-    auto STATE = std::make_shared<NodeBackProp>("State", 1, 1, 1, obs.total, 1);
+    auto STATE = go.Make("State", {1, 1, 1, obs.total});
+    STATE->free = [=](){};
     RL_Replay       replay(ROLLOUT, obs.total);
-    Actor_Critic    agent(go, STATE, ACT_DIM, HIDDEN_DIM);
-    //agent.load("../snake_ppo.bin");
-    PPOTrainer<Actor_Critic> PPO(go, agent, replay, PPO_EPOCHS, MINI_BATCH);
+    Actor_Critic   agent(STATE, ACT_DIM, HIDDEN_DIM);
+    if(AGENT_LOAD) agent.load("../best_models/main.bin");
+    PPOTrainer<Actor_Critic> PPO(agent, replay, PPO_EPOCHS, MINI_BATCH, LR);
     Transition seq;
 
     auto train_state = std::make_shared<NodeBackProp>("PPO State", PPO.batch, STATE->dim[1], STATE->dim[2], STATE->dim[3], 1);
     auto [A_prob_state, V_state] = agent.build_train(STATE);
     go.nodes = topological_sort(go.track({A_prob_state, V_state}));
-
-    int* argmaxindex;
-    SafeCudaMalloc("Argmax", argmaxindex, 1);
+    go.ParamCount();
     cudaMemcpy(STATE->output, obs.grid.data(), obs.total*sizeof(float), cudaMemcpyHostToDevice);
 
     int       ep         = 0;
@@ -1313,16 +1364,16 @@ bool runBlankTrain_PPO(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
                 case SDLK_ESCAPE: case SDLK_q: quit = true;  break;
                 case SDLK_m:      toMenu = true;              break;
                 case SDLK_s:
-                    agent.save("../snake_ppo.bin");
-                    std::printf("[saved] weights written to snake_ppo.bin\n");
+                    agent.save("../main.bin");
+                    std::printf("[saved] weights written to ../main.bin\n");
                     break;
             }
         }
         if (quit || toMenu) break;
 
-        go.forward();
+        else go.forward();
 
-        seq.action   = TopKSampleToCPU(A_prob_state, argmaxindex, ACT_DIM);
+        seq.action   = TopKSampleToCPU(A_prob_state, ACT_DIM);
         seq.log_prob = logf(ReadValueAt(A_prob_state, (int)seq.action) + 1e-27f);
         seq.value    = ReadValueAt(V_state, 0);
 
@@ -1348,8 +1399,9 @@ bool runBlankTrain_PPO(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
 
         if (++bufSteps == ROLLOUT)
         {
+            go.forward();
             isNan(V_state);
-            agent.save("../snake_ppo.bin");
+            agent.save("../main.bin");
 
             float bootstrap_value = 0.f;
             cudaMemcpy(&bootstrap_value, V_state->output, sizeof(float), cudaMemcpyDeviceToHost);
@@ -1361,7 +1413,6 @@ bool runBlankTrain_PPO(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
             piLoss   = agent.pi_loss;
             vLoss    = agent.v_loss;
             entropy  = agent.entropy;
-            std::cout << "Rebuilding \n";
             std::tie(A_prob_state, V_state)  = agent.build_train(STATE);
             go.nodes = topological_sort(go.track({A_prob_state, V_state}));
 
@@ -1385,7 +1436,7 @@ bool runBlankTrain_PPO(SDL_Renderer* ren, TTF_Font* fntMd, TTF_Font* fntSm)
     }
 
     go.clear_graph();
-    STATE->clear(); train_state->clear(); cudaFree(argmaxindex);
+    STATE->clear(); train_state->clear();
     return toMenu;
 }
 

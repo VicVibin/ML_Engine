@@ -33,13 +33,11 @@ __device__ inline void atomicMaxFloat(float* __restrict__  addr, float value);
 
 __device__ inline void atomicMinFloat(float* __restrict__ addr, float value);
 
-__device__ __forceinline__ double warpReduceSum(double val, int offset = 16);
+__device__ __forceinline__ float warpReduceSum(float val, int offset = 16);
 
 __device__ __forceinline__ int batch_chan_offset(int flag, int B_idx, int channel_idx, int num_channels, int inner_size);
 
 __device__ int ceil_div(const int a, const int b);
-
-
 
 __global__ void nth_row_kernel(const float* __restrict__ X, float* __restrict__ Y, const int which_row, const int b, const int c, const int h, const int w, const bool deriv);
 
@@ -49,10 +47,12 @@ __global__ void mulKernel(const float*  X, const float* Y, float*  Z, const unsi
 
 __global__ void HeadifyColChannel(const float* __restrict__ input, float* __restrict__ output, const int B, const int req_channels, const int row, const int col, int flag);
 
-__global__ void PEncoding(float* __restrict__ X, const int t, const int t_dim, const int total_size);
+__global__ void RotaryPositionalEncoding(const float* __restrict__ X, float* __restrict__ Y, const unsigned int batch, 
+const unsigned int channel, const unsigned int height, const unsigned int width, const unsigned int offset, const bool deriv=false);
+
+__global__ void PEncoding(float* __restrict__ X, const float* batched_t, const unsigned int batch, const unsigned int t_dim, const unsigned long long total_size);
 
 __global__ void MatPEncoding(const float* __restrict__ X, float* __restrict__ output, const int B, const int row, const int col, const int total, const int start_idx = 0);
-
 
 __global__ void bmm(const float* __restrict__ X,    const float* __restrict__ Y, float* __restrict__ Z, int B, int m, int n, int p, int backward = 0, int X_full=1, int Y_full=1, int Z_full=1, float scale = 1.f);
 
@@ -123,6 +123,20 @@ __global__ void GroupBackward(float* __restrict__ igrad, const float* __restrict
 __global__ void InstanceBackward(float* __restrict__ igrad, const float* __restrict__ node, const float* __restrict__ ngrad, const float* __restrict__ ggamma,const float* __restrict__ ggammanode, 
                               const float* __restrict__ variance, const float gamma, const float epsilon, const int B, 
                               const int channels, const int row, const int col);
+
+__global__ void VectorMean(const float* __restrict__ data, float* __restrict__ mean,
+                            const int batch, const int channels, const int row, const int col, const bool scale = true);
+
+__global__ void VectorStd(const float* __restrict__ data, const float* __restrict__ mean, float* __restrict__ std,
+                           const int batch, const int channels, const int row, const int col);
+
+__global__ void VNorm(float* __restrict__ data, const float* __restrict__ mean, const float* __restrict__ std,
+                       const int batch, const int channels, const int row, const int col,
+                       const float gamma, const float beta, const float epsilon);
+
+__global__ void VectorBackward(float* __restrict__ igrad, const float* __restrict__ node, const float* __restrict__ ngrad,
+                                const float* __restrict__ ggamma, const float* __restrict__ ggammanode, const float* __restrict__ variance,
+                                const float gamma, const float epsilon, const int batch, const int channels, const int row, const int col);
 
 __global__ void LayerMeanGrad(const float* __restrict__ ngrad, float* __restrict__ igrad, const int B, const int channels, const int row, const int col);
 
@@ -235,11 +249,19 @@ __global__ void BCompress(const float* __restrict__ X, float* __restrict__ Y, in
 __global__ void BCumAdd(float* __restrict__ X, const float* __restrict__ Y, int B, int channels, int rows, int columns);
 
 __global__ void broadcast_add_general(const float* __restrict__ X, const float* __restrict__ bias, float* __restrict__ output, const int B, const int channels, 
-                                      const int a, const int b, const int c, const int d);
+const int a, const int b, const int c, const int d);
 
-__global__ void broadcast_add_backward(const float* __restrict__ grad_out, float* __restrict__ grad_B, const int B, const int channels, const int a, const int b, const int c, const int d);
+__global__ void broadcast_add_backward(const float* __restrict__ grad_out, float* __restrict__ grad_B, const int B, const int channels, 
+const int a, const int b, const int c, const int d);
 
-__global__ void broadcast_add(const float*  __restrict__ X, const float*  __restrict__ bias, float*  __restrict__ output, const int B, const int kernels, const int row, const int col);
+__global__ void broadcast_mul_general(const float* __restrict__ X, const float* __restrict__ bias, float* __restrict__ output, const int B, const int channels, 
+const int a, const int b, const int c, const int d);
+
+__global__ void broadcast_mul_backward(const float* __restrict__ grad_out, float* __restrict__ grad_B, const int B, const int channels, 
+const int a, const int b, const int c, const int d);
+
+__global__ void broadcast_channel_add(const float* __restrict__ X, const float* __restrict__ bias, float* __restrict__ output, 
+const unsigned int batch, const unsigned int channels, const unsigned int row, const unsigned int col);
 
 __global__ void Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned long long total);
 
@@ -253,7 +275,13 @@ __global__ void Write_Numerals(T* __restrict__ X, const unsigned long long total
 
 __global__ void Scale_Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned long long total, const float scale);
 
-__global__ void AccumulateBC(const float* __restrict__ X, const float* __restrict__ scale, float* __restrict__ Y, const int B, const int C, const int H, const int W);
+__global__ void Scale_Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned long long total, const float* scale);
+
+__global__ void Scale_Write(const float* __restrict__ X, float* __restrict__ Y, const unsigned int batch, const unsigned long long total, const float* scale);
+
+__global__ void AccumulateBC(const float* __restrict__ X, const float* __restrict__ scale, float* __restrict__ Y, const unsigned int B, const unsigned int C, const unsigned int H, const unsigned int W);
+
+__global__ void AccumulateB(const float* __restrict__ X, float* __restrict__ Y, const float* scale, const unsigned int batch, const unsigned long long total);
 
 __global__ void SelfAdd(float* __restrict__ X, const unsigned long long total_size, const double scale);
 
@@ -264,6 +292,8 @@ __global__ void Accumulate(const float* __restrict__ X, float* __restrict__ Y, c
 __global__ void ScaleAdd(const float* __restrict__ X, const float* __restrict__ Y, float* __restrict__ Z, const float scale, const unsigned long long total_size);
 
 __global__ void Update(float* __restrict__ output, const float*  __restrict__ grad, const int total_size, const double* __restrict__ scale, const float lr);
+
+__global__ void batch_channel_squeeze(const float* __restrict__ X, float* __restrict__ average, const unsigned int batch, const unsigned int depth, const unsigned int a, const unsigned int b);
 
 __global__ void Channel_Squeeze1D(const float* __restrict__ X, float*  __restrict__ average, const int B, const int depth, const int a, const int b);
 
@@ -337,7 +367,7 @@ __global__ void StdNorm(float* __restrict__ X, const float img_max, const float 
 
 __global__ void StdDeNorm(float* __restrict__ X, const float img_max, const float mean, const float std, const unsigned long long total);
 
-__global__ void AddNoise(float* __restrict__ X, float* __restrict__ noise, const int t, const int T, const unsigned long long total_size);
+__global__ void AddNoise(float* __restrict__ X, const float* __restrict__ noise, const float* __restrict__ t, const int T, const unsigned int batch, const unsigned long long total_size);
 
 __global__ void UnifNoise(float*__restrict__ Y, const float mean, const float std, const unsigned long long total_size, const uint64_t seed);
 
@@ -392,6 +422,8 @@ __global__ void ISNAN(const numeric* __restrict__ X, const unsigned long long to
 }
 
 __global__ void GatherEmbeddings(float* __restrict__ output,const float* __restrict__ EmbedSpace,const int* __restrict__ keys, int c, int max_c, const int embed_dim, const unsigned long long total);
+
+__global__ void GatherKeys(float* __restrict__ output, const int* __restrict__ keys, int c, int max_c, const unsigned long long total);
 
 template <typename T1, typename T2>
 void ScaleValue(T1*  __restrict__ X, const T2 scale, const unsigned long long total, const int type = 0)
@@ -496,3 +528,13 @@ __global__ void gram_schmidt_cols(float* __restrict__ Q, float* __restrict__ R, 
 __global__ void frechet_preparation(const float* __restrict__ X, const float* __restrict__  dY, float* __restrict__ dX, const unsigned int B, const unsigned int C, const unsigned int H);
 
 __global__ void collect_frechet(const float* __restrict__ dY, float* __restrict__ dX, const unsigned int B, const unsigned int C, const unsigned int H);
+
+__global__ void GenerateGridKernel(float* __restrict__ grid_out, const int H, const int W);
+
+__global__ void GridSampleBilinearForward(const float* __restrict__ input, const float* __restrict__ grid, float* __restrict__ output,
+const int batch, const int channels, const int Hf, const int Wf, const int N, const bool align_corners);
+
+__global__ void GridSampleBilinearBackward(const float* __restrict__ input, const float* __restrict__ grid,
+const float* __restrict__ grad_output, float* __restrict__ grad_input, float* __restrict__ grad_grid, 
+const int batch, const int channels, const int Hf, const int Wf, const int N, const bool align_corners);
+
