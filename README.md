@@ -18,6 +18,7 @@ An ever evolving implementation of a machine learning library that can be used t
   - U_NET architecture
   - Langevin Sampling
   - Convolutional Blocks, etc
+  - Flow Matching
 
 - **Reinforcement Learning Architecture**: complete DDPM structure with:
   - Q-Learning
@@ -110,7 +111,7 @@ This implementation serves as an educational foundation for understanding how ma
 Key areas for extension:
 - Multi-GPU training
 - Cuda Streams for parallel data transfers and executions for independent kernels
-- A new structure of GraphOperations that can run kernels on changed node dimensions for changing kernels without having to clear and reallocate every time
+- A new structure of GraphOperations that can run kernels on changed node dimensions for changing kernels without having to clear and reallocate every time (Solved with RTEngine)
 - Faster kernels and improved cache hits
 - Better memory management and destructor for out of use allocations.. The current method I use is the most feasable method I have come up with does not clear useful memory
 
