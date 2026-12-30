@@ -1,110 +1,63 @@
 #include "diffusion.h"
+#include "transformer.h"
 
-VisionAttention::VisionAttention(const int Channels) : channels(Channels),
-Q(channels, channels,1,1,1,0, "Q"), K(channels, channels,1,1,1,0, "K"),
-V(channels, channels,1,1,1,0, "V"),P(channels, channels,1,1,1,0, "P"){}
 
-void VisionAttention::save(std::ofstream& f) const{Q.save(f); K.save(f); V.save(f); P.save(f);}
-void VisionAttention::load(std::ifstream& f){Q.load(f); K.load(f); V.load(f); P.load(f);}
-graph VisionAttention::forward(const graph& X)
+
+graph Patchify(const graph& X, const int p_row, const int p_col)
 {
-    if(X->dim[1] != channels)
+    const int B = X->dim[0], C = X->dim[1], H = X->dim[2], W = X->dim[3];
+    if(p_row <= 0 || p_col <= 0 || H % p_row != 0 || W % p_col != 0)
     {
-        std::cout << "Shape mismatch in Attention::forward()... Expected: " 
-        << channels << "channels | \t " << " Received: " << X->dim[1] << " channels \n";
+        printf("H and W must be divisible by positive patch dimensions (%i, %i) vs (%i, %i)\n", H, W, p_row,p_col);
+        std::exit(1);
     }
-     
-    auto X_in = GraphOperations::LayerNorm(X);
-    auto query = Q.forward(X_in);
-    auto key = K.forward(X_in);     
-    auto value = V.forward(X_in);   
-
-    std::vector<int> init = {key->dim[0], key->dim[1], key->dim[2], key->dim[3]};
-    std::vector<int> reshaped = {key->dim[0],1, key->dim[1], key->dim[2]*key->dim[3]};
-    query->reshape(reshaped); key->reshape(reshaped); value->reshape(reshaped);
-    auto pquery = GraphOperations::Permute(query,0,1,3,2); // batch x seq_len x channels
-    auto pkey = GraphOperations::Permute(key,0,1,3,2);     // batch x seq_len x channels
-    auto attn_scores = GraphOperations::BMMABT(pquery,pkey); // batch x seq_len x seq_len
-    auto scaled_attn = GraphOperations::Scale(attn_scores, 1.0f/sqrtf((float)channels));
-    auto softmax_attn = GraphOperations::SOFTMAX(scaled_attn, 1); // batch x seq_len x seq_len
-    auto attn_output = GraphOperations::BMM(softmax_attn,GraphOperations::Permute(value, 0,1,3,2)); // batch x seq_len x channels
-    auto p_attn_output = GraphOperations::Permute(attn_output,0,1,3,2); // batch x channels x seq_len
-    p_attn_output->reshape(init);
-    auto project = P.forward(p_attn_output); 
-    auto output = GraphOperations::LayerNorm(GraphOperations::Add(X_in, project)); output->op_name = "Attention Output";
-    return output;
+    const int N_row = H / p_row, N_col = W / p_col;
+    auto node = GraphOperations::Make(X->op_name + " patched", {B, 1, N_row*N_col, C * p_row * p_col}); 
+    node->inputs = {X};
+    const unsigned long long tpb = THREADSPERBLOCK;
+    const unsigned long long bpg = (node->total+tpb-1) /tpb;
+    node->forward  = [=](){patchify_kernel<false,false><<<bpg,tpb>>>(X->output, node->output, B, 1, C, H, W, p_row, p_col);};
+    node->backward = [=](){patchify_kernel<false,true><<<bpg,tpb>>>(node->grad, X->grad, B, 1, C, H, W, p_row, p_col);};
+    return node;
 }
 
-VisionCrossAttention::VisionCrossAttention(const int Channels, const int ContextLen, const int EmbedDim): 
-channels(Channels), context_len(ContextLen), embed_dim(EmbedDim),
-Q(channels,  channels, 1, 1, 1, 0, "Q"), K(embed_dim,embed_dim, 1, 1, 1, 0, "K"),
-V(embed_dim,embed_dim, 1, 1, 1, 0, "V"), P(channels,  channels, 1, 1, 1, 0, "P")
-{   
-        if(channels != embed_dim)
-        {
-            std::cout << "ERROR: channels (" << channels << ") must equal embed_dim ("<< embed_dim << ") for cross-attention\n";
-            std::exit(1);
-        }
+graph UnPatchify(const graph& X, const int p_row, const int p_col, const int H, const int W)
+{
+    const int B = X->dim[0], C = X->dim[3] / (p_row * p_col);
+    if(p_row <= 0 || p_col <= 0 || H % p_row != 0 || W % p_col != 0)
+    {
+        printf("H and W must be divisible by positive patch dimensions (%i, %i) vs (%i, %i)\n", H, W, p_row,p_col);
+        std::exit(1);
+    }
+    auto node = GraphOperations::Make(X->op_name + " unpatched", {B, C, H, W}); 
+    node->inputs = {X};
+    const unsigned long long tpb = THREADSPERBLOCK;
+    const unsigned long long bpg = (node->total+tpb-1) /tpb;
+    node->forward  = [=](){patchify_kernel<true,false><<<bpg,tpb>>>(X->output, node->output, B, 1, C, H, W, p_row, p_col);};
+    node->backward = [=](){patchify_kernel<true,true><<<bpg,tpb>>>(node->grad, X->grad, B, 1, C, H, W, p_row, p_col);};
+    return node;
 }
-void VisionCrossAttention::save(std::ofstream& f) const{Q.save(f); K.save(f); V.save(f); P.save(f);}
-void VisionCrossAttention::load(std::ifstream& f) {Q.load(f); K.load(f); V.load(f); P.load(f);}
-graph VisionCrossAttention::forward(const graph& X_in, const graph& Context)
-{   
-        if(Context == nullptr)
-        {
-            std::cout << "Context node is null in VisionCrossAttention::forward \n";
-            std::exit(1);
-        }
 
-        if(X_in->dim[1] != channels)
-        {
-            std::cout << "Shape mismatch in VisionCrossAttention::forward()... Expected: " << batch << " x " << channels 
-                      << " Received: " << X_in->dim[0] << " x " << X_in->dim[1] << "\n";
-            std::exit(1);
-        }
-
-        if(Context->dim[0] != X_in->dim[0])
-        {
-            std::cout << "Context batch mismatch in AttentionT::forward()\n";
-            std::exit(1);
-        }
-        
-        if(embed_dim != channels)
-        {
-            std::cout << "Embed dim and channels must be equal in VisionCrossAttention::forward()\n";
-            std::exit(1);
-        }
-
-        auto query = Q.forward(Context); // batch x embed dim == channels x seq_len
-        auto key = K.forward(X_in);  // batch x channels x seq_len
-        auto value = V.forward(X_in); // batch x channels x seq_len
-        
-        std::vector<int> init = {key->dim[0], key->dim[1], key->dim[2], key->dim[3]};
-        std::vector<int> reshaped = {key->dim[0],1, key->dim[1], key->dim[2]*key->dim[3]};
-        query->reshape(reshaped); key->reshape(reshaped); value->reshape(reshaped);
-
-        auto pquery = GraphOperations::Permute(query,0,1,3,2); // batch x seq_len x channels
-        auto pkey = GraphOperations::Permute(key,0,1,3,2);     // batch x seq_len x channels
-        auto attn_scores = GraphOperations::BMMABT(pquery,pkey); // batch x seq_len x seq_len
-        auto scaled_attn = GraphOperations::Scale(attn_scores, 1.0f/sqrtf((float)channels));
-        auto softmax_attn = GraphOperations::SOFTMAX(scaled_attn, 1); // batch x seq_len x seq_len
-        auto attn_output = GraphOperations::BMM(softmax_attn,GraphOperations::Permute(value,0,1,3,2)); // batch x seq_len x channels
-        auto p_attn_output = GraphOperations::Permute(attn_output,0,1,3,2); // batch x channels x seq_len
-        p_attn_output->reshape(init);
-        auto project = P.forward(p_attn_output);
-        auto output = GraphOperations::Add(X_in, project); output->op_name = "Cross-Attention Output";
-        return output;
-        
-
-
+VisionAttention::VisionAttention(const int channels, const int patch_size, const int embed_dim, const int num_heads, const int t_hidden) : 
+channels(channels), patch_size(patch_size), embed_dim(embed_dim), num_heads(num_heads),
+attn(channels * patch_size * patch_size, embed_dim, num_heads, "Vision-Flash Attention"),
+time_proj(t_hidden, channels, "Vision Attention Time Proj"){}
+void VisionAttention::save(std::ofstream& f) const{attn.save(f); time_proj.save(f);}
+void VisionAttention::load(std::ifstream& f){attn.load(f); time_proj.load(f);}
+graph VisionAttention::forward(const graph& X_in, const graph& t_emb)
+{
+    auto H = t_emb ? GraphOperations::Broadcast_Channel(X_in, time_proj.forward(t_emb)) : X_in;
+    auto X = Patchify(H, patch_size, patch_size);
+    auto out = attn.forward(X);
+    return GraphOperations::Add(X_in, UnPatchify(out, patch_size, patch_size, X_in->dim[2], X_in->dim[3]));
 }
 
 ResidualBlock::ResidualBlock(const int in_channels, const int out_channels, const int t_hidden, const int stride): 
 in(in_channels), out(out_channels), hidden(t_hidden), stride(stride),
 conv1(in_channels,  out_channels,3,3,stride,1, "ResBlock Conv1"), conv2(out_channels, out_channels,3,3,1,1, "ResBlock Conv2"),
-time_mlp(t_hidden, out_channels, "ResBlock Time MLP")
+skipconv(nullptr), time_mlp(t_hidden, out_channels, "ResBlock Time MLP")
 {
-    if(in != out || stride != 1) skipconv =  new Convolute2D(in_channels, out_channels,1,1,stride,0, "ResBlock SkipConv");
+    if(in != out || stride != 1) skipconv = std::make_unique<Convolute2D>(in_channels, out_channels,1,1,stride,0, "ResBlock SkipConv");
 }
 void ResidualBlock::save(std::ofstream& f) const
 {
@@ -130,14 +83,15 @@ graph ResidualBlock::forward(const graph& x, const graph & t_emb)
         // Could be a data leakage because skip conv gets initialized though not used and takes memory. Small though
 }
 
-U_NET::U_NET(const int in_channels, const int out_channels, const int init_depth, const int t_node): 
+U_NET::U_NET(const int in_channels, const int out_channels, 
+    const int init_depth, const int t_node, const int attn_patch_size, const int attn_embed_dim, const int attn_num_heads) : 
     t_embed_dim(t_node), t_hidden(t_node/2),
     time_mlp(t_embed_dim, t_hidden), 
     enc1(in_channels, init_depth, t_hidden), 
     enc2(init_depth, init_depth * 2, t_hidden, 2),
     enc3(init_depth * 2, init_depth * 4, t_hidden, 2), enc4(init_depth * 4, init_depth * 8, t_hidden, 2),
-    b0(init_depth * 8, init_depth * 8, t_hidden),
-    b1(init_depth * 8, init_depth * 8, t_hidden),
+    b0(init_depth* 8, attn_patch_size, attn_embed_dim, attn_num_heads, t_hidden),
+    b1(init_depth* 8, attn_patch_size, attn_embed_dim, attn_num_heads, t_hidden),
     up1(init_depth * 8, init_depth * 8, 2, 2, 2, 0, "UpConv 1"),
     dec1(init_depth * 8 + init_depth * 4, init_depth * 4, t_hidden),
     up2(init_depth * 4, init_depth * 4, 2, 2, 2, 0, "UpConv 2"),
@@ -161,6 +115,12 @@ void U_NET::save(const str& filename) const
     dec1.save(f); dec2.save(f); dec3.save(f);
     up1.save(f); up2.save(f); up3.save(f);
     out.save(f);
+    f.flush();
+    if (!f.good())
+    {
+        std::cerr << "Error writing model file: " << filename << std::endl;
+        std::exit(1);
+    }
     f.close();
     std::cout << "Model saved successfully to " << filename << "\n";
 
@@ -186,11 +146,16 @@ void U_NET::load(const str& filename)
     dec1.load(f); dec2.load(f); dec3.load(f);
     up1.load(f); up2.load(f); up3.load(f);
     out.load(f);
+    if (!f.good())
+    {
+        std::cerr << "Error reading model file: " << filename << std::endl;
+        std::exit(1);
+    }
 
     f.close();
 
     std::cout << "Model loaded successfully from " << filename << "\n";
-    }
+}
 
 graph U_NET::build(const graph& input, const graph& t)
 {
@@ -203,9 +168,9 @@ graph U_NET::build(const graph& input, const graph& t)
     auto e4 = enc4.forward(e3, t_mlp);
 
     // Attention
-    auto b_0  = b0.forward(e4, t_mlp);
-    auto b_1  = b1.forward(b_0, t_mlp);
-        
+    auto b_0 = b0.forward(e4, t_mlp);
+    auto b_1 = b1.forward(b_0, t_mlp);
+
     // Upsampling path with skip connections
     auto up_1 = up1.forward(b_1);   auto d1_in = GraphOperations::CopyCrop(up_1, e3);  auto d1 = dec1.forward(d1_in, t_mlp); 
     auto up_2 = up2.forward(d1);    auto d2_in = GraphOperations::CopyCrop(up_2, e2);  auto d2 = dec2.forward(d2_in, t_mlp);

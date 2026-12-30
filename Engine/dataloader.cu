@@ -1,4 +1,5 @@
 #include "dataloader.h"
+#include <memory>
 
 #ifdef _WIN32
 Text FolderPaths(const str& folder, const int filenums) 
@@ -9,31 +10,32 @@ Text FolderPaths(const str& folder, const int filenums)
     WIN32_FIND_DATAA fd;
     HANDLE hFind = FindFirstFileA(search_path.c_str(), &fd);
 
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                files.emplace_back(fd.cFileName);
-            }
-        } while (FindNextFileA(hFind, &fd));
-        FindClose(hFind);
-    }
-    if(filenums <= 0) return files;
-
-    if (static_cast<int>(files.size()) < filenums)
-    {
-        std::cout << "Not enough files in directory... num files: " << files.size() << "\n";
-        if(files.size() > 0 ) for(const auto &i : files) std::cout << i << "\t";
-    }
-
-    if(static_cast<int>(files.size()) == filenums)
-    {
+    if (hFind == INVALID_HANDLE_VALUE) {
+        std::cerr << "Cannot open directory: " << folder << "\n";
         return files;
     }
 
-    Text new_files;
-    for(int i =0; i < filenums;++i) new_files.push_back(files[i]);
+    auto closer = [](HANDLE h){ if (h != INVALID_HANDLE_VALUE) FindClose(h); };
+    std::unique_ptr<void, decltype(closer)> guard(hFind, closer);
 
-    return new_files;
+    do {
+        if (fd.cFileName[0] == '.') continue;
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            files.emplace_back(fd.cFileName);
+        }
+    } while (FindNextFileA(hFind, &fd));
+
+    std::sort(files.begin(), files.end());
+    if (filenums <= 0) return files;
+
+    if (static_cast<int>(files.size()) < filenums)
+    {
+        std::cerr << "Not enough files in directory... num files: " << files.size() << "\n";
+    }
+
+    const size_t limit = std::min(static_cast<size_t>(filenums), files.size());
+    files.resize(limit);
+    return files;
 }
 
 #else
@@ -41,15 +43,15 @@ Text FolderPaths(const str& folder, const int filenums)
 {
     Text files;
  
-    DIR* dir = opendir(folder.c_str());
-    if (!dir) {
+    DIR* raw_dir = opendir(folder.c_str());
+    if (!raw_dir) {
         std::cerr << "Cannot open directory: " << folder << "\n";
         return files;
     }
+    std::unique_ptr<DIR, decltype(&closedir)> dir(raw_dir, &closedir);
  
     struct dirent* entry;
-    while ((entry = readdir(dir)) != nullptr) {
-        // Skip the "." and ".." pseudo-entries
+    while ((entry = readdir(dir.get())) != nullptr) {
         if (entry->d_name[0] == '.') continue;
  
         str fullPath = folder + "/" + entry->d_name;
@@ -59,22 +61,16 @@ Text FolderPaths(const str& folder, const int filenums)
             files.emplace_back(entry->d_name);
         }
     }
-    closedir(dir);
+    std::sort(files.begin(), files.end());
     if (filenums <= 0) return files;
  
     if (static_cast<int>(files.size()) < filenums) {
-        std::cout << "Not enough files in directory... num files: "
+        std::cerr << "Not enough files in directory... num files: "
                   << files.size() << "\n";
-        for (const auto& f : files) std::cout << f << "\t";
     }
  
-    if (static_cast<int>(files.size()) == filenums) return files;
- 
-    // Trim or return whatever we have
-    Text new_files;
-    for (int i = 0; i < filenums && i < static_cast<int>(files.size()); ++i)
-        new_files.push_back(files[i]);
- 
-    return new_files;
+    const size_t limit = std::min(static_cast<size_t>(filenums), files.size());
+    files.resize(limit);
+    return files;
 }
 #endif

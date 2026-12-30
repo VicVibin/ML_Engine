@@ -15,5 +15,5 @@ public:
 };
 
 Text LoadStory(const str& path);
-void Reading(Text string);
-Text read_words(Text words, const int start, const int end);
+void Reading(const Text& string);
+Text read_words(const Text& words, const int start, const int end);

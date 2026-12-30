@@ -20,11 +20,14 @@ An ever evolving implementation of a machine learning library that can be used t
   - Convolutional Blocks, etc
   - Flow Matching
 
-- **Reinforcement Learning Architecture**: complete DDPM structure with:
+- **Reinforcement Learning Architecture**: complete structure with:
   - Q-Learning
   - PPO
+  - GRPO
+  - GSPO
+  - TRPO
 
-- **Advanced Optimizers**: SGD, Adam and AdamW optimizer with momentum and bias correction
+- **Advanced Optimizers**: SGD, Adam and AdamW optimizer with momentum and bias correction, currently working on Muon
 - **Text Processing**: Built-in tokenization and textual embeddings
 - **Image Processing** - Uses OpenCV library to convert images to vectors/matrices
 - **Flexible Inference**: TopK sampling with configurable parameters and KV Caching for improved attention efficiency (more methods to come)

@@ -22,6 +22,7 @@ Text TextProcessor::readAllStories(const str& folderPath)
 
         str line;
         while (std::getline(file, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line == "----------") break;
             if (!line.empty()) allLines.push_back(line);
         }
@@ -49,23 +50,26 @@ Text TextProcessor::cleanText(const Text& lines) {
 
 bool TextProcessor::isAlpha(const str& word) {
     if (word.empty()) return false;
-    return std::all_of(word.begin(), word.end(), ::isalpha);
+    return std::all_of(word.begin(), word.end(), [](unsigned char c){ return std::isalpha(c) != 0; });
 }
 
 str TextProcessor::toLower(const str& string) 
 {   
 
     str result = string;
-    std::transform(result.begin(), result.end(), result.begin(), ::tolower);
+    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c){ return static_cast<char>(std::tolower(c)); });
     return result;
 }
 
 str TextProcessor::removePunctuation(const str& string) {
     str result;
-    str punctuation = ",.\"'!@#$%^&*(){}?/;`~:<>+=-\\";
+    result.reserve(string.size());
+    const str punctuation = ",.\"'!@#$%^&*(){}?/;`~:<>+=-\\";
     for (char c : string) {
         if (punctuation.find(c) == str::npos) {
             result += c;
+        } else {
+            result += ' ';
         }
     }
     return result;
@@ -89,17 +93,18 @@ Text LoadStory(const str& path)
     return cleanedWords;
 }
 
-void Reading(Text string)
+void Reading(const Text& string)
 {
     for (const auto & word: string){std::cout << word << "\t";}
         std::cout << "\n";
         std::cout << "_____________________ \n";
 }
 
-Text read_words(Text words, const int start, const int end)
+Text read_words(const Text& words, const int start, const int end)
 {
     Text selectedWords;
-    for (int i = start; i < end && i < words.size(); ++i)
+    const int s = std::max(0, start);
+    for (int i = s; i < end && i < (int)words.size(); ++i)
     {
         selectedWords.push_back(words[i]);
     }
